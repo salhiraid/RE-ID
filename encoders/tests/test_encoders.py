@@ -1,0 +1,186 @@
+"""Tests for encoders/. Run from the study folder:
+  .venv/bin/python -m unittest discover -s encoders/tests -t .
+The real models, real weights and the official repositories are NOT used here.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+from encoders import clipreid, common, osnet, transreid
+
+ENV_KEYS = ("REID_WEIGHTS", "REID_DEVICE", "REID_REPO", "REID_PREPROC")
+
+
+def _clean_env():
+    return mock.patch.dict(os.environ, {k: "" for k in ENV_KEYS}, clear=False)
+
+
+class CommonPreprocessingTests(unittest.TestCase):
+    def test_shape_dtype_and_channel_order(self):
+        img = np.zeros((224, 224, 3), dtype=np.uint8)
+        img[:, :, 0] = 255  # B channel (BGR) = 255 -> RGB channel 2 must be 1.0 before normalisation
+        batch = common.to_model_batch([img, img], (256, 128), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+        self.assertEqual(batch.shape, (2, 3, 256, 128))
+        self.assertEqual(batch.dtype, np.float32)
+        self.assertTrue(np.allclose(batch[:, 2], 1.0, atol=1e-6))  # blue -> third RGB plane
+        self.assertTrue(np.allclose(batch[:, 0], 0.0, atol=1e-6))
+
+    def test_normalisation_values(self):
+        img = np.full((50, 60, 3), 128, dtype=np.uint8)
+        mean = (0.48145466, 0.4578275, 0.40821073)
+        std = (0.26862954, 0.26130258, 0.27577711)
+        batch = common.to_model_batch([img], (256, 128), mean, std)
+        v = 128 / 255.0
+        for c in range(3):
+            expected = (v - mean[c]) / std[c]
+            self.assertTrue(np.allclose(batch[0, c], expected, atol=1e-3), f"channel {c}")
+
+    def test_empty_batch(self):
+        out = common.to_model_batch([], (256, 128), (0.5,) * 3, (0.5,) * 3)
+        self.assertEqual(out.shape, (0, 3, 256, 128))
+        self.assertEqual(out.dtype, np.float32)
+
+    def test_rejects_non_bgr(self):
+        with self.assertRaises(ValueError):
+            common.to_model_batch([np.zeros((10, 10), np.uint8)], (256, 128), (0.5,) * 3, (0.5,) * 3)
+
+
+class MissingWeightsTests(unittest.TestCase):
+    def test_each_module_names_reid_weights(self):
+        for mod in (osnet, transreid, clipreid):
+            with self.subTest(module=mod.__name__), _clean_env():
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.encode([np.zeros((224, 224, 3), np.uint8)])
+                self.assertIn("REID_WEIGHTS", str(ctx.exception))
+
+    def test_missing_weights_file_is_reported(self):
+        with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": "/nonexistent/x.pth"}):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                osnet.encode([np.zeros((224, 224, 3), np.uint8)])
+            self.assertIn("REID_WEIGHTS", str(ctx.exception))
+
+    def test_repo_modules_need_reid_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "w.pth"
+            torch.save({}, w)
+            for mod in (transreid, clipreid):
+                with self.subTest(module=mod.__name__), _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(w)}):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        mod.encode([np.zeros((224, 224, 3), np.uint8)])
+                    self.assertIn("REID_REPO", str(ctx.exception))
+
+    @unittest.skipIf(torch.cuda.is_available(), "CUDA is available here")
+    def test_cuda_without_cuda_is_an_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "w.pth"
+            torch.save({}, w)
+            with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(w), "REID_DEVICE": "cuda"}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    common.device_name()
+                self.assertIn("cuda", str(ctx.exception))
+
+
+class ManifestTests(unittest.TestCase):
+    REQUIRED = {"model_name", "preproc_mode", "split_sha256", "checkpoint", "checkpoint_sha256", "embedding_dim",
+                "input_size", "normalisation", "device", "torch", "created"}
+
+    def test_writes_required_keys_and_correct_sha256(self):
+        payload = b"fake checkpoint bytes\n" * 1000
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "ckpt.pth"
+            ckpt.write_bytes(payload)
+            out = Path(td) / "templates" / "osnet__letterbox"
+            with _clean_env():
+                path = common.write_manifest(out, "osnet", "letterbox", ckpt, embedding_dim=512,
+                                             normalisation={"mean": [0.485, 0.456, 0.406]}, device="cpu")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(self.REQUIRED <= set(data), set(self.REQUIRED) - set(data))
+        self.assertIsNone(data["split_sha256"])
+        self.assertEqual(data["model_name"], "osnet")
+        self.assertEqual(data["preproc_mode"], "letterbox")
+        self.assertEqual(data["checkpoint_sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(data["embedding_dim"], 512)
+        self.assertEqual(data["input_size"], [256, 128])
+
+    def test_explicit_sha256_is_used_as_given(self):
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "c.pth"
+            ckpt.write_bytes(b"abc")
+            path = common.write_manifest(td, "clipreid", "unpad_stretch", ckpt, "deadbeef")
+            self.assertEqual(json.loads(path.read_text())["checkpoint_sha256"], "deadbeef")
+
+
+class OsnetFakeModelTests(unittest.TestCase):
+    """Runs osnet.encode with a fake 'torchreid' module (tiny net with the same call interface)."""
+
+    DIM = 16
+
+    class TinyReID(torch.nn.Module):
+        def __init__(self, num_classes: int, dim: int):
+            super().__init__()
+            self.backbone = torch.nn.Conv2d(3, dim, kernel_size=1)
+            self.classifier = torch.nn.Linear(dim, num_classes)
+
+        def forward(self, x):
+            assert tuple(x.shape[1:]) == (3, 256, 128), x.shape  # encoder must feed 256x128 RGB
+            return self.backbone(x).mean(dim=(2, 3))  # feature before the classifier
+
+    def _fake_torchreid(self):
+        dim = self.DIM
+
+        def build_model(name, num_classes, loss, pretrained):
+            self.assertEqual(name, "osnet_x1_0")
+            return OsnetFakeModelTests.TinyReID(num_classes, dim)
+
+        mod = types.ModuleType("torchreid")
+        mod.models = types.SimpleNamespace(build_model=build_model)
+        return mod
+
+    def test_encode_shape_dtype_and_manifest_dim(self):
+        torch.manual_seed(0)
+        src = self.TinyReID(num_classes=5, dim=self.DIM)
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "osnet_fake.pth"
+            torch.save(src.state_dict(), w)
+            rng = np.random.default_rng(0)
+            imgs = [rng.integers(0, 255, size=(224, 224, 3), dtype=np.uint8) for _ in range(3)]
+            with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(w)}), \
+                    mock.patch.dict(sys.modules, {"torchreid": self._fake_torchreid()}):
+                common._CACHE.clear()
+                osnet.EMBEDDING_DIM = None
+                out = osnet.encode(imgs)
+                self.assertEqual(out.shape, (3, self.DIM))
+                self.assertEqual(out.dtype, np.float32)
+                self.assertEqual(osnet.EMBEDDING_DIM, self.DIM)
+                again = osnet.encode(imgs)  # cached model, same result
+                self.assertTrue(np.allclose(out, again))
+                empty = osnet.encode([])
+                self.assertEqual(empty.shape, (0, self.DIM))
+        common._CACHE.clear()
+
+    def test_missing_torchreid_is_clear_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "w.pth"
+            torch.save(self.TinyReID(5, self.DIM).state_dict(), w)
+            with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(w)}), mock.patch.dict(sys.modules, {"torchreid": None}):
+                common._CACHE.clear()
+                with self.assertRaises(ImportError) as ctx:
+                    osnet.encode([np.zeros((224, 224, 3), np.uint8)])
+                self.assertIn("torchreid", str(ctx.exception))
+        common._CACHE.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()
