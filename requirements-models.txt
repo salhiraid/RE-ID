@@ -1,0 +1,25 @@
+# Environment for the three encoders (TransReID, CLIP-ReID, OSNet) and the zero-shot inference.
+# Separate from requirements.txt because torch and torchvision must match each other.
+# Install in its own venv:
+#   python3 -m venv .venv-models && . .venv-models/bin/activate
+#   pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-models.txt
+# Versions in the comments are the ones the encoders were set up with on this machine.
+
+torch==2.9.1               # CPU build; for CUDA use the matching CUDA wheel of 2.9.1 instead of --index-url cpu
+torchvision==0.24.1        # must match torch
+numpy>=1.24                # tested 2.5.4
+pandas>=2.0                # eval kit (reid_eval_kit), tested 3.1.2
+matplotlib>=3.8            # eval kit plots, tested 3.11.2
+pyyaml>=6.0                # configs, tested 6.0.4
+pillow>=10.0               # tested 13.0.0
+opencv-python-headless>=4.8  # crops and video, tested 5.1.0.95
+timm==1.0.32               # TransReID ViT backbone
+yacs==0.1.8                # official TransReID and CLIP-ReID config system
+torchreid==0.2.5           # OSNet (torchreid model zoo weights)
+tensorboard>=2.10          # imported by torchreid; tested 2.22.0
+ftfy>=6.0                  # CLIP tokenizer utilities used by CLIP-ReID, tested 6.3.1
+regex>=2024.0              # CLIP tokenizer, tested 2026.12.10
+scikit-image>=0.20         # official repos, tested 0.26.0
+tqdm>=4.60                 # official repos, tested 4.70.1
+gdown>=5.0                 # download the checkpoints from Google Drive, tested 6.5.2
