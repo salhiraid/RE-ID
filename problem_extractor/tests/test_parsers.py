@@ -1,0 +1,114 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from problem_extractor.inputs import find_eval_files, find_tracking_file, read_video_csv, tracking_index
+from problem_extractor.parsers import (parse_associations, parse_switches, parse_swaps, parse_track_summary,
+                                       parse_tracking)
+from problem_extractor.problems import gt_of_switch
+
+
+class AssociationsTest(unittest.TestCase):
+    def test_maps_both_directions_and_skips_bad_lines(self):
+        h2g, g2h, bad = parse_associations("({1,2}, {10})\n({3}, {})\nnot a pair\n")
+        self.assertEqual(h2g[1], {10})
+        self.assertEqual(h2g[2], {10})
+        self.assertEqual(h2g[3], set())
+        self.assertEqual(g2h[10], {1, 2})
+        self.assertEqual(bad, 1)
+
+
+class SwitchesTest(unittest.TestCase):
+    def test_lines_and_bad_count(self):
+        events, bad = parse_switches("10: 7-->8\n20: 3-->4\njunk\n")
+        self.assertEqual(events, [(10, 7, 8), (20, 3, 4)])
+        self.assertEqual(bad, 1)
+
+    def test_gt_inference_rule(self):
+        h2g = {1: {10}, 2: {10}, 3: {11}, 4: {12}, 5: {13, 14}, 6: set(), 7: {20}}
+        self.assertEqual(gt_of_switch(1, 2, h2g), [10])        # common GT
+        self.assertEqual(gt_of_switch(3, 4, h2g), [11])        # no common GT: unique GT of h1
+        self.assertEqual(gt_of_switch(6, 7, h2g), [20])        # h1 has no GT: unique GT of h2
+        self.assertEqual(gt_of_switch(5, 6, h2g), [])          # h1 has two GTs, h2 none: unknown
+        self.assertEqual(gt_of_switch(8, 9, h2g), [])          # unknown on both sides
+        self.assertEqual(gt_of_switch(7, 5, h2g), [20])        # h1 unique 20 (h2 has two): h1 rule
+        self.assertEqual(gt_of_switch(3, 7, {3: {11}, 7: {11, 12}}), [11])  # common GT
+
+
+class SwapsTest(unittest.TestCase):
+    def test_quoted_format_with_comments_and_dedupe(self):
+        text = '% header\n"clip_a.mp4" 10 7\n"clip_a.mp4" 10 7\n"clip_b.mp4" 55 3\n'
+        self.assertEqual(parse_swaps(text), [(10, 7), (55, 3)])
+
+    def test_dict_literal(self):
+        self.assertEqual(parse_swaps("{'clip_a': [(10, 7), (12, 7)], 'clip_b': [[30, 2]]}"),
+                         [(10, 7), (12, 7), (30, 2)])
+
+    def test_dict_literal_bad_shape_raises(self):
+        with self.assertRaises(ValueError):
+            parse_swaps("{'clip_a': 5}")
+
+    def test_free_lines_frame_then_ids(self):
+        self.assertEqual(parse_swaps("10 7\n20 8 9\n"), [(10, 7), (20, 8), (20, 9)])
+
+
+class TrackSummaryTest(unittest.TestCase):
+    def test_lists_and_precision_union(self):
+        text = ("Recall Missed GT ids (due to coverage) : 3;4\n"
+                "Recall Missed GT ids (due to late init) :\n"
+                "Recall Missed GT ids (due to Switch/Swap) : 5\n"
+                "Number of missed GT ids (due to Switch/Swap) : 1\n"
+                "Precision problematic Hypothesis ids : 9;10\n"
+                "Precision False hypo ids : 10;11\n")
+        s = parse_track_summary(text)
+        self.assertEqual(s["missed_cov"], [3, 4])
+        self.assertEqual(s["missed_init"], [])
+        self.assertEqual(s["missed_ss"], [5])
+        self.assertIsNone(s["missed_ss_count"])  # spec regex has no whitespace allowed after the colon (see docs open questions)
+        self.assertEqual(parse_track_summary("Number of missed GT ids (due to Switch/Swap):2\n")["missed_ss_count"], 2)
+        self.assertEqual(s["precision"], [9, 10, 11])
+
+
+class TrackingTest(unittest.TestCase):
+    def test_mot_lines_with_extra_columns(self):
+        boxes, bad = parse_tracking("# comment\n1 7 10 20 30 40 1 -1 -1 -1\n2 7 11 21 30 40 0.9\n1 7 99 99 1 1\nshort 1\n")
+        self.assertEqual(boxes[7][1], (10.0, 20.0, 30.0, 40.0))  # first box per frame kept
+        self.assertEqual(boxes[7][2], (11.0, 21.0, 30.0, 40.0))
+        self.assertEqual(bad, 1)  # the 'short 1' line; the duplicate frame line is 6 fields and valid
+
+
+class FileDiscoveryTest(unittest.TestCase):
+    def test_longest_numeric_token_and_ambiguity(self):
+        with tempfile.TemporaryDirectory() as td:
+            algo = Path(td)
+            (algo / "tracking_all" / "a").mkdir(parents=True)
+            (algo / "tracking_all" / "a" / "run_7_20240101.txt").write_text("")
+            idx = tracking_index(algo)
+            self.assertIn("20240101", idx)
+            self.assertIsNotNone(find_tracking_file(idx, "20240101"))
+            (algo / "tracking_all" / "b").mkdir(parents=True)
+            (algo / "tracking_all" / "b" / "20240101.txt").write_text("")
+            with self.assertRaises(ValueError):
+                find_tracking_file(tracking_index(algo), "20240101")
+
+    def test_eval_names_vehicle_suffix(self):
+        with tempfile.TemporaryDirectory() as td:
+            e = Path(td)
+            (e / "5_vehicle.swaps.txt").write_text("")
+            (e / "5.track.txt").write_text("")
+            f = find_eval_files(e, "5")
+            self.assertEqual(f["swaps"].name, "5_vehicle.swaps.txt")
+            self.assertEqual(f["track"].name, "5.track.txt")
+            self.assertIsNone(f["list_associations"])
+
+    def test_csv_relative_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "v.csv"
+            p.write_text("id,Video_file\n7,videos/7.mp4\n", encoding="utf-8")
+            rows = read_video_csv(p)
+            self.assertEqual(rows[0].video_id, "7")
+            self.assertEqual(rows[0].video_file, Path(td) / "videos" / "7.mp4")
+
+
+if __name__ == "__main__":
+    unittest.main()

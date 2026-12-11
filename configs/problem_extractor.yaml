@@ -1,0 +1,9 @@
+# Config for problem_extractor (spec: docs/PROBLEM_PIPELINE.md). Paths are placeholders; set them on the machine that runs this.
+csv: /path/to/videos.csv                 # columns: id, Video_file (relative paths resolved from the csv folder)
+algo_root: /path/to/tracker_eval_root    # contains tracking_all/<folder>/<video_id>.txt and eval_all/all/
+out_dir: /path/to/problem_out            # never inside the git repo
+window_frames: 30                        # +- frames around each swap/switch event for crops
+crop_size: 224                           # must stay 224 (kit loader)
+min_box_px: 32                           # crops with width or height below this are rejected (too_small)
+video_ids: null                          # optional list of video ids; null = all rows of the csv
+overwrite: false                         # refuse to overwrite existing problems.json / meta.json
