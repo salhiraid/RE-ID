@@ -41,3 +41,12 @@ reports/       phase reports
 - `docs/STATUS.md` always shows the current phase, the current gate, and what is blocking. Agents read it first and update it when a gate changes.
 - `docs/DECISIONS.md` is the decision log; update it with each decision.
 - Data and model weights are git-ignored and never committed.
+
+## Server setup
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover -s dataset_generator/tests -t .
+python -m unittest discover -s problem_extractor/tests -t .
+( cd reid_eval_kit && python selftest.py --quick )
+```

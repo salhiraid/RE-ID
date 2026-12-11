@@ -1,0 +1,14 @@
+# Study environment (dataset generation, problem extraction, evaluation kit).
+# Tested with Python 3.12 and the versions in the comments. Install in a venv:
+#   python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+# Torch: CPU build is enough for the synthetic tests and dataset/problem generation.
+# For GPU training or fast evaluation, install the CUDA build of torch first, see https://pytorch.org.
+numpy>=1.24        # tested 2.5.5
+pandas>=2.0        # tested 3.1.2
+opencv-python-headless>=4.8   # video I/O and crops; tested 5.1.0
+matplotlib>=3.8    # plots in the eval kit; tested 3.11.2 (do not use cm.get_cmap, removed in 3.9)
+pyyaml>=6.0        # configs; tested 6.0.4
+pillow>=10.0       # image utilities of the eval kit; tested 13.0.0
+torch>=2.0         # eval kit similarity matrices; tested 2.15.0 (CPU)
+
+# Test runner: the tests use the standard library unittest, no extra package is needed.
