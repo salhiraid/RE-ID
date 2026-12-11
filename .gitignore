@@ -5,3 +5,6 @@ __pycache__/
 .venv/
 dataset_generator/out/
 reid_eval_kit/**/__pycache__/
+external/
+models/*.pth
+.venv-models/
