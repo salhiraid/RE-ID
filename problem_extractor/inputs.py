@@ -10,8 +10,9 @@ from typing import Dict, List, Optional
 import yaml
 
 EVAL_KINDS = ("list_associations", "significant_switchs", "swaps", "track")
-REQUIRED_KEYS = ["csv", "algo_root", "out_dir"]
-DEFAULTS = {"window_frames": 30, "crop_size": 224, "min_box_px": 32, "video_ids": None, "overwrite": False}
+REQUIRED_KEYS = ["csv", "eval_all", "out_dir"]
+DEFAULTS = {"window_frames": 30, "crop_size": 224, "min_box_px": 32, "video_ids": None, "overwrite": False,
+            "frame_base": 0, "algo_root": None, "tracking_dir": None}
 
 
 def load_config(path: Path, dry_run: bool = False) -> dict:
@@ -22,11 +23,29 @@ def load_config(path: Path, dry_run: bool = False) -> dict:
             raise SystemExit(f"{path}: missing key {k!r}")
     cfg = {**DEFAULTS, **raw}
     cfg["dry_run"] = dry_run
+    if not cfg["tracking_dir"] and not cfg["algo_root"]:
+        raise SystemExit(f"{path}: give tracking_dir (tracking folder) or algo_root (tracking_all is read below it)")
     if int(cfg["window_frames"]) < 0:
         raise SystemExit("window_frames must be >= 0")
     if int(cfg["crop_size"]) != 224:
         raise SystemExit("crop_size must be 224 (the kit loader checks 224x224 crops)")
+    if int(cfg["frame_base"]) not in (0, 1):
+        raise SystemExit("frame_base must be 0 or 1")
+    cfg["frame_base"] = int(cfg["frame_base"])
     return cfg
+
+
+def tracking_folder(cfg: dict) -> Path:
+    """tracking_dir if set (wins), else <algo_root>/tracking_all. Both hold <folder>/<video_id>.txt one level down."""
+    if cfg.get("tracking_dir"):
+        return Path(cfg["tracking_dir"]).resolve()
+    return (Path(cfg["algo_root"]) / "tracking_all").resolve()
+
+
+def eval_folder(eval_all: Path) -> Path:
+    """The folder with the per-video eval files: <eval_all>/all if that exists, else eval_all itself."""
+    sub = eval_all / "all"
+    return sub if sub.is_dir() else eval_all
 
 
 @dataclass(frozen=True)
@@ -53,10 +72,9 @@ def read_video_csv(csv_path: Path) -> List[VideoEntry]:
     return out
 
 
-def tracking_index(algo_root: Path) -> Dict[str, List[Path]]:
-    """Map video id -> tracking txt files under tracking_all/<folder>/. The id is the longest numeric token of the stem."""
+def tracking_index(root: Path) -> Dict[str, List[Path]]:
+    """Map video id -> tracking txt files under <root>/<folder>/. The id is the longest numeric token of the stem."""
     index: Dict[str, List[Path]] = {}
-    root = algo_root / "tracking_all"
     if not root.is_dir():
         return index
     for p in sorted(root.glob("*/*.txt")):
@@ -76,10 +94,6 @@ def find_tracking_file(index: Dict[str, List[Path]], video_id: str) -> Optional[
     if len(cands) > 1:
         raise ValueError(f"video {video_id}: several tracking files {[str(c) for c in cands]}")
     return cands[0]
-
-
-def eval_dir(algo_root: Path) -> Path:
-    return algo_root / "eval_all" / "all"
 
 
 def find_eval_files(edir: Path, video_id: str) -> Dict[str, Optional[Path]]:

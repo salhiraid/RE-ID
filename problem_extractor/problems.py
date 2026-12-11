@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Set, Tuple
 
-from .parsers import parse_associations, parse_switches, parse_swaps, parse_track_summary
+from .parsers import Pred, parse_associations, parse_switches, parse_swaps, parse_track_summary
 
 TYPE_ORDER = ["swap", "switch", "miss_cov", "miss_init", "miss_ss", "precision"]
-TrackBoxes = Dict[int, Dict[int, Tuple[float, float, float, float]]]
+TrackBoxes = Dict[int, Dict[int, Pred]]
 
 
 def gt_of_switch(h1: int, h2: int, h2g: Dict[int, Set[int]]) -> List[int]:
@@ -30,7 +30,7 @@ def _box_entry(hypo: int, frame: int, track: TrackBoxes, which: Optional[str] = 
     b = track.get(hypo, {}).get(frame)
     if b is None:
         return None
-    e = {"hypo_id": hypo, "frame": frame, "box": [b[0], b[1], b[2], b[3]]}
+    e = {"hypo_id": hypo, "frame": frame, "box": [b.x, b.y, b.w, b.h]}
     if which is not None:
         e["which"] = which
     return e
@@ -53,10 +53,12 @@ def boxes_first_last(hypo_ids: List[int], track: TrackBoxes) -> List[dict]:
 
 
 def build_problems(video_id: str, assoc_text: Optional[str], switch_text: Optional[str], swap_text: Optional[str],
-                   track_text: Optional[str], tracking: TrackBoxes) -> Tuple[List[dict], dict]:
+                   track_text: Optional[str], tracking: TrackBoxes, frame_base: int = 0) -> Tuple[List[dict], dict]:
     """Return (problem records without problem_id ordering applied, info dict with parse counts and warnings).
 
     Each record: {type, frame, hypo_ids, gt_ids, boxes}. Problem ids are assigned by `number_problems`.
+    Event frames from the eval files are shifted by -frame_base (1 = the eval files are 1-based). Events that end up
+    negative are dropped with a warning.
     """
     info: dict = {"bad_lines": {}, "warnings": []}
     h2g: Dict[int, Set[int]] = {}
@@ -71,6 +73,10 @@ def build_problems(video_id: str, assoc_text: Optional[str], switch_text: Option
         info["bad_lines"]["significant_switchs"] = bad
         seen = set()
         for k, h1, h2 in events:
+            k -= frame_base
+            if k < 0:
+                info["warnings"].append(f"switch at frame {k + frame_base} dropped (frame before 0 with frame_base={frame_base})")
+                continue
             gt = gt_of_switch(h1, h2, h2g)
             key = (k, tuple(gt), h1, h2)
             if key in seen:
@@ -81,6 +87,10 @@ def build_problems(video_id: str, assoc_text: Optional[str], switch_text: Option
 
     if swap_text is not None:
         for frame, h in parse_swaps(swap_text):
+            frame -= frame_base
+            if frame < 0:
+                info["warnings"].append(f"swap of hypo {h} dropped (frame before 0 with frame_base={frame_base})")
+                continue
             gt = sorted(h2g.get(h, set()))
             records.append({"type": "swap", "frame": frame, "hypo_ids": [h], "gt_ids": gt,
                             "boxes": boxes_at_event([h], frame, tracking)})

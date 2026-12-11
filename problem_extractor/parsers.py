@@ -9,7 +9,7 @@ import ast
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 # ---- association maps -------------------------------------------------------------------------
 _ASSOC_LINE = re.compile(r"\{([^{}]*)\}\s*,\s*\{([^{}]*)\}")
@@ -138,29 +138,46 @@ def parse_track_summary(text: str) -> dict:
     return res
 
 
-def parse_tracking(text: str) -> Tuple[Dict[int, Dict[int, Tuple[float, float, float, float]]], int]:
-    """MOT predictions `frame track_id x y w h [...]` -> ({track_id: {frame: (x, y, w, h)}}, bad lines).
+class Pred(NamedTuple):
+    """One tracker prediction. x, y is the top-left corner (MOT convention, assumed; see docs)."""
+    x: float
+    y: float
+    w: float
+    h: float
+    score: float
+    category: str
 
-    Whitespace separated, extra columns ignored, lines starting with # are comments. If a track has two boxes in one
-    frame, the first one is kept.
+
+def parse_tracking(text: str, frame_base: int = 0) -> Tuple[Dict[int, Dict[int, Pred]], int]:
+    """Tracker predictions -> ({track_id: {frame: Pred}}, bad lines).
+
+    Line shape (whitespace separated):
+      frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy
+    Columns 0-5 are frame, id, x, y, w, h; column 6 is the score (must be a number), column 7 the category (kept as
+    text). Everything after column 7 is ignored, whatever it contains and however many tokens it has.
+    Lines starting with # are comments. `frame_base` 1 shifts frames by -1 to 0-based indices. If a track has two
+    boxes in one frame, the first one is kept. Frames that become negative are counted as bad lines.
     """
-    boxes: Dict[int, Dict[int, Tuple[float, float, float, float]]] = defaultdict(dict)
+    boxes: Dict[int, Dict[int, Pred]] = defaultdict(dict)
     bad = 0
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         parts = s.split()
-        if len(parts) < 6:
+        if len(parts) < 8:
             bad += 1
             continue
         try:
-            frame, tid = int(float(parts[0])), int(float(parts[1]))
-            x, y, w, h = (float(v) for v in parts[2:6])
+            frame, tid = int(float(parts[0])) - frame_base, int(float(parts[1]))
+            x, y, w, h, score = (float(v) for v in parts[2:7])
         except ValueError:
             bad += 1
             continue
-        boxes[tid].setdefault(frame, (x, y, w, h))
+        if frame < 0:
+            bad += 1
+            continue
+        boxes[tid].setdefault(frame, Pred(x, y, w, h, score, parts[7]))
     return dict(boxes), bad
 
 

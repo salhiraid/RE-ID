@@ -1,6 +1,6 @@
 # Problem extractor — spec and formats
 
-**Status:** v0.1, implemented in `problem_extractor/`. Open questions in section 7 are not decided.
+**Status:** v0.2, implemented in `problem_extractor/`. Open points are in section 7.
 **Code:** `problem_extractor/` (`python -m problem_extractor --config configs/problem_extractor.yaml [--dry_run]`).
 **Tests:** `.venv/bin/python -m unittest discover -s problem_extractor/tests -t .`
 
@@ -9,7 +9,10 @@
 | key | meaning |
 |---|---|
 | `csv` | CSV with columns `id` (video id) and `Video_file` (mp4 path; relative paths are resolved from the CSV folder) |
-| `algo_root` | folder with `tracking_all/<folder>/<video_id>.txt` and `eval_all/all/` |
+| `eval_all` | folder with the per-video eval files of this run. If `<eval_all>/all/` exists it is used, else `eval_all` itself. Required |
+| `tracking_dir` | optional. Tracking folder used directly: `<tracking_dir>/<folder>/<video_id>.txt`. If set (not null), it wins over `algo_root` |
+| `algo_root` | used when `tracking_dir` is not set: tracking files are read from `<algo_root>/tracking_all/<folder>/<video_id>.txt`. One of `tracking_dir` / `algo_root` is required |
+| `frame_base` | 0 (default, in the config) or 1. With 1, every eval frame and every tracking frame is shifted by -1 before lookup. Open point, see section 7 |
 | `out_dir` | output root; must not be inside a git repository |
 | `window_frames` | half-width W of the crop window around an event (default 30) |
 | `crop_size` | 224 (the kit loader checks 224x224) |
@@ -17,9 +20,19 @@
 | `video_ids` | optional list; null = all CSV rows |
 | `overwrite` | false: refuse to overwrite an existing `problem_set/videos/<id>/meta.json` |
 
-**Tracking file.** `tracking_all/<folder>/<video_id>.txt`, MOT-style: `frame track_id x y w h [conf ...]`, whitespace separated, extra columns ignored, lines starting with `#` are comments. The video id is the longest numeric token of the file stem. Two files for one id is an error for that video.
+**Tracking file.** `<tracking folder>/<folder>/<video_id>.txt`, whitespace separated, one prediction per line:
 
-**Eval files.** `eval_all/all/<video_id>.<kind>.txt` or `eval_all/all/<video_id>_vehicle.<kind>.txt` (the `_vehicle` form wins if both exist). Kinds:
+```
+frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy
+```
+
+- Columns 0-5 are `frame`, `id`, `x`, `y`, `w`, `h`. Column 6 is `score` (must be a number). Column 7 is `category`, kept as text.
+- Everything after column 7 is ignored, whatever it contains and however many tokens it has (for example `[31`, `x:`, `visibility`).
+- A line with fewer than 8 columns, or a non-numeric score, is a bad line (counted, skipped).
+- `x, y` is assumed to be the **top-left corner** (MOT convention). Not confirmed on real data (section 4).
+- Lines starting with `#` are comments. The video id is the longest numeric token of the file stem. Two files for one id is an error for that video.
+
+**Eval files.** `<eval folder>/<video_id>.<kind>.txt` or `<eval folder>/<video_id>_vehicle.<kind>.txt` (the `_vehicle` form wins if both exist). Kinds:
 
 | kind | format | parsed as |
 |---|---|---|
@@ -29,6 +42,8 @@
 | `track` | summary lines (regexes below) | missed GT ids and false hypo ids |
 
 Track summary regexes (as specified): `Recall Missed GT ids (due to coverage)\s*:(.*)$`, `Recall Missed GT ids (due to late init)\s*:(.*)$`, `Recall Missed GT ids (due to Switch/Swap)\s*:(.*)$`, `Number of missed GT ids (due to Switch/Swap)\s*:(\d+)`, and `(?:Precision problematic Hypothesis ids|Precision False hypo ids)\s*:(.*)$`. Lists are `;`-separated integers. The count line is only cross-checked against the list length (a warning is logged on mismatch).
+
+Eval frames (switch K, swap frame) are shifted by `-frame_base`; an event that becomes negative is dropped with a warning.
 
 A missing file for a video is treated as empty and logged. A parse error in one eval file marks that video as failed in `summary.json` and the other videos continue.
 
@@ -46,67 +61,91 @@ Output: `<out_dir>/problems/<video_id>/problems.json`, a JSON list of records:
 
 | type | source | frame | hypo_ids | gt_ids | boxes |
 |---|---|---|---|---|---|
-| `swap` | `swaps`, one record per (frame, hypo), deduplicated | event frame | `[hypo]` | GT of the hypo (association map; may be empty) | predicted box of the hypo at the event frame (omitted if absent) |
-| `switch` | `significant_switchs`, one record per (K, gt, h1, h2), deduplicated | K | `[h1, h2]` | GT inferred by the rule below (`[]` = unknown) | boxes of h1 and h2 at K |
+| `swap` | `swaps`, one record per (frame, hypo), deduplicated | event frame (0-based) | `[hypo]` | GT of the hypo (association map; may be empty or several) | predicted box of the hypo at the event frame (omitted if absent) |
+| `switch` | `significant_switchs`, one record per (K, gt, h1, h2), deduplicated | K (0-based) | `[h1, h2]` | GT inferred by the rule below (`[]` = unknown; several = ambiguous) | boxes of h1 and h2 at K |
 | `miss_cov`, `miss_init`, `miss_ss` | track summary, one record per missed GT id | null | hypos associated with that GT (may be empty) | `[g]` | first and last frame of each hypo (`which`: `first` / `last`) |
 | `precision` | track summary (both wordings, union), one record per hypo id | null | `[hypo]` | GT of the hypo (may be empty) | first and last frame of the hypo |
 
-**Switch GT rule** (`problems.gt_of_switch`): the GT ids common to h1 and h2 in the association maps; if none, the unique GT of h1 if it has exactly one; else the unique GT of h2 if it has exactly one; else `[]` (unknown). If several GT ids are common, all are listed (see section 7).
+**Switch GT rule** (`problems.gt_of_switch`): the GT ids common to h1 and h2 in the association maps; if none, the unique GT of h1 if it has exactly one; else the unique GT of h2 if it has exactly one; else `[]` (unknown). If several GT ids are common, all are listed in `gt_ids` (see section 3, label rule).
 
 **Boxes** are read from the tracking file, `[x, y, w, h]`. A hypo id that is not in the tracking file gives no box entry.
 
+**Miss and precision problems** are written to `problems.json` and `problem_summary.csv` like the others, but **no crops are exported for them** (no event frame). This is unchanged from v0.1 and is an open point: the data owner has not yet decided whether they need crops (section 7, item 4).
+
 Summaries:
 - `<out_dir>/problems/problem_summary.csv`: `video_id, problem_id, type, frame, hypo_ids, gt_ids` (one row per problem; id lists joined with `;`).
-- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, missing eval files, parse errors, warnings, bad line counts.
+- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts.
 
 ## 3. Problem crop dataset
 
-Output: `<out_dir>/problem_set/videos/<video_id>/meta.json` and `crops/<hypo_id>/<frame>.jpg`. Readable by `reid_eval_kit/reid_data` (`load_dataset(<out_dir>/problem_set)`).
+Output: `<out_dir>/problem_set/videos/<video_id>/meta.json` and `crops/<problem_id>/<hypo_id>/<frame>.jpg`. Readable by `reid_eval_kit/reid_data` (`load_dataset(<out_dir>/problem_set)`).
 
-**Which problems get crops:** swap and switch only. Each event gives frames `[K-W, K+W]` for every involved hypo id, where W = `window_frames`, using the predicted box from the tracking file. Frames before 0 are skipped. Miss and precision problems have no event frame and produce no crops (open question 4).
+**Which problems get crops:** swap and switch only. Each event gives frames `[K-W, K+W]` for every involved hypo id, where W = `window_frames`, using the predicted box from the tracking file. Frames before 0 are skipped.
+
+**Copies per problem.** Each problem keeps its own copy of every crop. A box requested by two problems (for example a swap and a switch at the same frame) is written twice, to `crops/<problem_id_1>/<hypo>/<frame>.jpg` and `crops/<problem_id_2>/<hypo>/<frame>.jpg`. Each copy is its own track in `meta.json`:
+- `track_id` = `tracklet_id` = `<problem_id>_<hypo_id>`;
+- `problem_id`, `hypo_id` are also stored in the track;
+- `tracks[*].crops[*].crop_file` references the copy path.
 
 **Crop rules:**
 - Accepted: box fully inside the image (checked with `dataset_generator.geometry.is_cut_by_edge`, which also treats a box touching the edge as cut), and `min(w, h) >= min_box_px`.
-- Rejected, recorded in `rejected_crops` with reason: `cut_by_edge`, `too_small`, `frame_not_in_video`. Too-small crops are also logged.
+- Rejected, recorded in `rejected_crops` with reason: `cut_by_edge`, `too_small`, `frame_not_in_video`. Each rejected box is listed once, with the `problem_ids` that asked for it. Too-small crops are also logged.
 - Letterboxing: `dataset_generator.geometry.letterbox_crop` (scale = 224 / max(w, h), centred, black padding), BGR JPEG quality 95. `crop_transform` = `{pad_x, pad_y}`.
-- A crop requested by several problems is written once and lists all of them in `problem_ids`.
-- `frame_offset_to_event` = frame minus the nearest event frame of the crop's problems. `role` = `event` if the frame equals one of those event frames, else `window`.
-- Frame numbers are used as 0-based video frame indices (open question 1).
+- Each crop record: `frame`, `crop_file`, `identity_id`, `label_source`, `frame_offset_to_event` (frame minus the problem's event frame), `role` (`event` if the frame equals the event frame, else `window`), `bbox`, `crop_transform`, `timestamp_s`. The problem is identified by the track and by the path.
 
-**meta.json:** `video_id`, `n_crops` (= number of crops listed under `tracks`), `n_tracks`, `tracks` (each: `track_id` = hypo id as string, `tracklet_id` = `<video_id>_<hypo id>`, `identity_id` = the GT id as string, `crops`), `rejected_crops`, `identity_notes`, `crop_params` (size, window_frames, min_box_px, effective_fps, image_size), `source` (tracking file, video file, eval file names, `mode: "predictions"`).
+**Identity label (per problem, applied to every crop of that problem, both hypotheses):**
 
-**Identity:** `identity_id` is the GT id from the association map of the hypo itself. If the hypo has no GT id or several, `identity_id` is `null` and the reason is listed in `identity_notes`. The kit loader then uses `tracklet_id` as the identity and reports it.
+| problem | identity_id | label_source |
+|---|---|---|
+| switch with exactly one GT id in `gt_ids` | that GT id (string) | `switch_gt` |
+| switch with several common GT ids | null | `ambiguous` (the problem record lists all ids; the label is not chosen) |
+| switch with no GT id (`gt_ids` = `[]`) | null | `unknown` |
+| swap whose hypo has exactly one GT id | that GT id (string) | `swap_gt` |
+| swap whose hypo has several or no GT ids | null | `unknown` |
+
+Switch crops do not use the per-hypo association. Every null label is listed in `identity_notes` with the reason.
+
+**meta.json:** `video_id`, `n_crops` (= number of crops listed under `tracks`), `n_tracks`, `tracks` (each: `track_id`, `tracklet_id`, `problem_id`, `hypo_id`, `identity_id`, `label_source`, `crops`), `label_source_counts`, `rejected_crops`, `identity_notes`, `crop_params` (size, window_frames, min_box_px, effective_fps, image_size), `source` (tracking file, video file, eval file names, `mode: "predictions"`).
+
+The kit loader reads the track-level `identity_id`; a null identity falls back to `tracklet_id` and is reported by the loader.
 
 **Dry run** (`--dry_run`): writes `problems/` only, no crops, no meta.json.
 
-## 4. Assumptions made (to confirm)
+## 4. Assumptions made (to confirm on real data)
 
-1. Frame numbers in the eval and tracking files are 0-based indices into the video.
-2. Free-line swap format `frame id [id ...]`: the first integer is the frame, every further integer is a hypo id (one swap record each).
-3. Dict-literal swap format: values are lists of `(frame, hypo)` pairs. Other shapes are a parse error for that video.
-4. `miss_*` and `precision` problems are one record per GT id (miss) or per hypo id (precision).
-5. Track summary count regex `Number of missed GT ids (due to Switch/Swap)\s*:(\d+)` is used exactly as written, so `: 1` with a space does not match (only `:1` with no space). It is cross-checked only.
-6. Tracking folder: only `tracking_all/<folder>/<id>.txt` is searched (one level down). Eval folder: only `eval_all/all/`.
-7. The old visualizer script was not available in the repository; its parsers are ported from the regexes and formats in the spec.
+1. **x, y is the top-left corner** of the box (MOT convention). Not confirmed. If the tracker writes the centre, every box and crop is wrong.
+2. **Frame base 0** (`frame_base: 0`): eval and tracking frames are 0-based indices into the video. Not answered (section 7, item 1). `frame_base: 1` shifts both by -1.
+3. **Switch label rule**: the switch's `gt_ids` (common GT; if none, the unique GT of h1, else of h2) decides the crop label. The fallback to h1 or h2 gives a label even when the two hypotheses share no GT. If the label should use only the common GT, the fallback cases must become `unknown`.
+4. **"The" GT of a swap** is the association set of its hypothesis: label only when that set has exactly one GT id. Several or none gives `unknown`.
+5. **Tracking prediction line**: score is column 6 and category is column 7; both are required (a line with fewer than 8 columns is bad). The tracker's `quality`, `assoc`, `[31 ...]` and velocity columns are not used.
+6. **`tracking_dir`** has the same layout as `tracking_all`: one subfolder level, `<folder>/<video_id>.txt`.
+7. **`eval_all`**: `<eval_all>/all/` is used if it exists, else `eval_all` itself.
+8. Free-line swap format `frame id [id ...]`: the first integer is the frame, every further integer is a hypo id (one swap record each).
+9. Dict-literal swap format: values are lists of `(frame, hypo)` pairs. Other shapes are a parse error for that video.
+10. `miss_*` and `precision` problems are one record per GT id (miss) or per hypo id (precision).
+11. Track summary count regex `Number of missed GT ids (due to Switch/Swap)\s*:(\d+)` is used exactly as written, so `: 1` with a space does not match (only `:1` with no space). It is cross-checked only.
 
 ## 5. Tests
 
-`problem_extractor/tests/`: parsers (associations, switches, swaps in all three forms, track summary, MOT tracking, file discovery, CSV paths), problem building (swap at frame 10, switch GT rule, counts, first/last boxes), crop export on a synthetic mp4 (counts, rejections, identity, shared crops, pixel check of the event frame, load with the kit loader), pipeline (dry run, missing files, refusal inside the repo, overwrite guard, CLI).
+`problem_extractor/tests/`:
+- parsers: associations, switches, swaps in all three forms, track summary, prediction lines (exact line shape, variable extra tokens, category as text, bad lines, frame base), file discovery, CSV paths;
+- problems: swap at frame 10, switch GT rule, counts, first/last boxes, frame base, identity label rules (single, several, none);
+- crops on a synthetic mp4: counts, one copy per problem (files and tracks), rejections, labels and `label_source_counts`, roles, pixel check of the event frame, several-GT switch (ambiguous), no-GT swap (unknown), no crops for miss/precision, load with the kit loader;
+- pipeline: dry run, missing files, `tracking_dir` wins over `algo_root`, `eval_all` pointing at `all/`, config checks, refusal inside the repo, overwrite guard, CLI.
 
 ## 6. Not done
 
-- Crops for miss and precision problems (no event frame; see open question 4).
-- Viewpoint, 3D position, occlusion, keypoints and attribute fields in crop records (not in the spec; the kit treats them as unknown).
+- Crops for miss and precision problems (no event frame; open point, section 7 item 4).
+- Viewpoint, 3D position, occlusion, keypoints, score and attribute fields in crop records (score and category are parsed but not exported; the kit treats occlusion and position as unknown).
 
-## 7. Open questions
+## 7. Open points
 
-1. Frame base: are eval and tracking frame numbers 0-based (used here) or 1-based (MOT convention)? A 1-based file would shift every crop by one frame.
-2. Who runs the eval tool: us, or the data owner? This decides whether `eval_all/` is produced here or delivered.
-3. Which tracker prediction format is used: MOT txt as specified, or another export? Confirm the column order and the meaning of `conf`.
-4. Window and miss/precision crops: is `window_frames` = 30 right? For miss and precision problems there is no event frame, so no crops are made. Should they use the first and last frame of the hypo, or should the problem dataset cover only swaps and switches?
-5. A crop used by two problems is stored once with both `problem_ids`. Is that acceptable for the dataset, or should each problem have its own copy?
-6. Switch with several common GT ids: all are listed in `gt_ids`, and the crop identity is still per hypo. Is that the intended label?
-7. For switches, the spec says the crop label is "the GT id" of the event, while `identity_id` is per hypo (from the association map). These agree when each hypo has one GT id. Which one should win when they differ?
-8. The free-line swap format and the dict-literal swap shape are assumptions (section 4). Please send one real `swaps` file of each form, if they exist.
-9. The `Number of missed GT ids (due to Switch/Swap)` regex does not accept a space before the number. Should it?
-10. The old visualizer script is not in the repository. Send it, or confirm that the regexes in the spec are the reference.
+Decided in v0.2 (from the user's answers): eval folder per run (`eval_all`), tracking via `tracking_dir` or `algo_root`, prediction format and parsing, one crop copy per problem with the `crops/<problem_id>/<hypo_id>/` layout, identity labels per problem with `label_source`, ambiguous switch handling.
+
+Still open:
+1. **Frame base**: are eval and tracking frame numbers 0-based (current default, `frame_base: 0`) or 1-based (MOT convention)? Not answered. The config switch allows a change without code edits. A 1-based file with `frame_base: 0` shifts every crop by one frame.
+2. **Who runs the eval tool**: us, or the data owner? This decides whether `eval_all/` is produced here or delivered.
+3. **Window and miss/precision crops**: is `window_frames` = 30 right? Miss and precision problems still get no crops. Should they use the first and last frame of the hypo? Not answered.
+4. The `Number of missed GT ids (due to Switch/Swap)` regex does not accept a space before the number. Should it?
+5. The old visualizer script is not in the repository. Send it, or confirm that the regexes in the spec are the reference.
+6. Real `swaps` files of the free-line and dict-literal forms have not been checked (section 4, items 8-9).

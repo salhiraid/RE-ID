@@ -69,12 +69,44 @@ class TrackSummaryTest(unittest.TestCase):
         self.assertEqual(s["precision"], [9, 10, 11])
 
 
+EXACT_LINE = "0 7 100 100 50 60 0.9 car 1 2 [31 x: visibility 100 100] 1.5 -2.0 0.1 0.2"
+
+
 class TrackingTest(unittest.TestCase):
-    def test_mot_lines_with_extra_columns(self):
-        boxes, bad = parse_tracking("# comment\n1 7 10 20 30 40 1 -1 -1 -1\n2 7 11 21 30 40 0.9\n1 7 99 99 1 1\nshort 1\n")
-        self.assertEqual(boxes[7][1], (10.0, 20.0, 30.0, 40.0))  # first box per frame kept
-        self.assertEqual(boxes[7][2], (11.0, 21.0, 30.0, 40.0))
-        self.assertEqual(bad, 1)  # the 'short 1' line; the duplicate frame line is 6 fields and valid
+    def test_exact_line_shape(self):
+        boxes, bad = parse_tracking(EXACT_LINE + "\n")
+        self.assertEqual(bad, 0)
+        p = boxes[7][0]
+        self.assertEqual((p.x, p.y, p.w, p.h), (100.0, 100.0, 50.0, 60.0))
+        self.assertEqual(p.score, 0.9)
+        self.assertEqual(p.category, "car")  # kept as text
+
+    def test_category_is_text_not_number(self):
+        boxes, _ = parse_tracking("0 7 1 2 3 4 0.5 2 1 2\n")
+        self.assertEqual(boxes[7][0].category, "2")
+
+    def test_extra_tokens_ignored_whatever_their_number(self):
+        for extra in ("", " 1", " [31 x: visibility 100 100]", " [31 x: visibility 100 100] 1.5 -2.0 0.1 0.2 junk 9 9 9"):
+            boxes, bad = parse_tracking(f"0 7 100 100 50 60 0.9 car 1 2{extra}\n")
+            self.assertEqual(bad, 0, extra)
+            p = boxes[7][0]
+            self.assertEqual((p.x, p.y, p.w, p.h, p.score, p.category), (100.0, 100.0, 50.0, 60.0, 0.9, "car"), extra)
+
+    def test_first_box_per_frame_kept_and_bad_lines_counted(self):
+        text = "# comment\n" + EXACT_LINE + "\n1 7 11 21 30 40 0.9 car 1 2\n0 7 99 99 1 1 0.9 car 1 2\n" \
+               "0 7 1 2 3 4 0.9\n0 7 1 2 3 4 high car 1 2\nshort 1\n"
+        boxes, bad = parse_tracking(text)
+        self.assertEqual(boxes[7][0].x, 100.0)     # the first frame-0 line wins
+        self.assertEqual(boxes[7][1].x, 11.0)
+        self.assertEqual(bad, 3)                   # 7 columns, non-numeric score, short line
+
+    def test_frame_base_one_shifts_to_zero_based(self):
+        boxes, bad = parse_tracking("1 7 1 2 3 4 0.9 car 1 2\n2 7 5 6 3 4 0.9 car 1 2\n", frame_base=1)
+        self.assertEqual(sorted(boxes[7]), [0, 1])
+        self.assertEqual(boxes[7][1].x, 5.0)
+        self.assertEqual(bad, 0)
+        _, bad = parse_tracking("0 7 1 2 3 4 0.9 car 1 2\n", frame_base=1)
+        self.assertEqual(bad, 1)                   # frame -1 after the shift
 
 
 class FileDiscoveryTest(unittest.TestCase):
@@ -83,13 +115,13 @@ class FileDiscoveryTest(unittest.TestCase):
             algo = Path(td)
             (algo / "tracking_all" / "a").mkdir(parents=True)
             (algo / "tracking_all" / "a" / "run_7_20240101.txt").write_text("")
-            idx = tracking_index(algo)
+            idx = tracking_index(algo / "tracking_all")
             self.assertIn("20240101", idx)
             self.assertIsNotNone(find_tracking_file(idx, "20240101"))
             (algo / "tracking_all" / "b").mkdir(parents=True)
             (algo / "tracking_all" / "b" / "20240101.txt").write_text("")
             with self.assertRaises(ValueError):
-                find_tracking_file(tracking_index(algo), "20240101")
+                find_tracking_file(tracking_index(algo / "tracking_all"), "20240101")
 
     def test_eval_names_vehicle_suffix(self):
         with tempfile.TemporaryDirectory() as td:

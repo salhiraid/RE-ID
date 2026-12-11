@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .crops import export_video_crops, reset_video_dir
-from .inputs import (EVAL_KINDS, eval_dir, find_eval_files, find_tracking_file, read_video_csv, tracking_index)
-from .parsers import parse_associations, parse_tracking, read_text
+from .inputs import (EVAL_KINDS, eval_folder, find_eval_files, find_tracking_file, read_video_csv, tracking_folder,
+                     tracking_index)
+from .parsers import parse_tracking, read_text
 from .problems import TYPE_ORDER, build_problems, number_problems
 
 log = logging.getLogger("problem_extractor")
@@ -32,7 +33,6 @@ def check_out_dir(out_dir: Path) -> None:
 def run(cfg: dict, config_path: Path) -> dict:
     out = Path(cfg["out_dir"]).resolve()
     check_out_dir(out)
-    algo_root = Path(cfg["algo_root"]).resolve()
     csv_path = Path(cfg["csv"]).resolve()
     if not csv_path.is_file():
         raise SystemExit(f"csv not found: {csv_path}")
@@ -55,8 +55,9 @@ def run(cfg: dict, config_path: Path) -> dict:
         if existing:
             raise SystemExit(f"outputs exist and overwrite is false (first: {existing[0]}); set overwrite: true or a new out_dir")
 
-    index = tracking_index(algo_root)
-    edir = eval_dir(algo_root)
+    tdir = tracking_folder(cfg)
+    index = tracking_index(tdir)
+    edir = eval_folder(Path(cfg["eval_all"]).resolve())
     if not edir.is_dir():
         log.warning("eval folder %s does not exist; all eval files treated as missing", edir)
 
@@ -73,10 +74,10 @@ def run(cfg: dict, config_path: Path) -> dict:
             vs["errors"].append(str(exc))
             tf = None
         if tf is None:
-            log.warning("%s: no tracking file under %s/tracking_all/*/; treated as empty", e.video_id, algo_root)
+            log.warning("%s: no tracking file under %s/*/; treated as empty", e.video_id, tdir)
             vs["missing_eval_files"].append("tracking")
         vs["tracking_file"] = str(tf) if tf else None
-        tracking, bad_tr = parse_tracking(read_text(tf) or "") if tf else ({}, 0)
+        tracking, bad_tr = parse_tracking(read_text(tf) or "", cfg["frame_base"]) if tf else ({}, 0)
         if bad_tr:
             vs["warnings"].append(f"tracking: {bad_tr} bad lines skipped")
 
@@ -89,13 +90,15 @@ def run(cfg: dict, config_path: Path) -> dict:
             texts[kind] = read_text(files[kind])
         try:
             records, info = build_problems(e.video_id, texts["list_associations"], texts["significant_switchs"],
-                                           texts["swaps"], texts["track"], tracking)
+                                           texts["swaps"], texts["track"], tracking, cfg["frame_base"])
         except (ValueError, SyntaxError) as exc:
             log.error("%s: cannot parse eval outputs: %s", e.video_id, exc)
             vs["errors"].append(f"parse: {exc}")
             continue
         vs["bad_lines"] = info["bad_lines"]
         vs["warnings"].extend(info["warnings"])
+        for w in info["warnings"]:
+            log.warning("%s: %s", e.video_id, w)
         problems = number_problems(e.video_id, records)
         counts = {t: 0 for t in TYPE_ORDER}
         for p in problems:
@@ -121,14 +124,13 @@ def run(cfg: dict, config_path: Path) -> dict:
             log.error("%s: %s; no crops written", e.video_id, msg)
             vs["errors"].append(msg)
             continue
-        h2g, _, _ = parse_associations(texts["list_associations"]) if texts["list_associations"] is not None else ({}, {}, 0)
         video_out = set_root / e.video_id
         if cfg["overwrite"]:
             reset_video_dir(video_out)
         src = {"tracking_file": vs["tracking_file"], "video_file": str(e.video_file),
                "eval_files": vs["eval_files"]}
         try:
-            meta = export_video_crops(e.video_id, e.video_file, video_out, problems, tracking, h2g,
+            meta = export_video_crops(e.video_id, e.video_file, video_out, problems, tracking,
                                       int(cfg["window_frames"]), int(cfg["crop_size"]), int(cfg["min_box_px"]), src)
         except RuntimeError as exc:
             log.error("%s: crop export failed: %s", e.video_id, exc)
@@ -136,6 +138,7 @@ def run(cfg: dict, config_path: Path) -> dict:
             continue
         vs["n_crops"] = meta["n_crops"]
         vs["n_rejected"] = len(meta["rejected_crops"])
+        vs["label_source_counts"] = meta["label_source_counts"]
         log.info("%s: %d crops, %d rejected", e.video_id, meta["n_crops"], len(meta["rejected_crops"]))
 
     prob_root.mkdir(parents=True, exist_ok=True)

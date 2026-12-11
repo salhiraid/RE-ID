@@ -1,6 +1,9 @@
 # Config for problem_extractor (spec: docs/PROBLEM_PIPELINE.md). Paths are placeholders; set them on the machine that runs this.
 csv: /path/to/videos.csv                 # columns: id, Video_file (relative paths resolved from the csv folder)
-algo_root: /path/to/tracker_eval_root    # contains tracking_all/<folder>/<video_id>.txt and eval_all/all/
+eval_all: /path/to/eval_all              # folder with the per-video eval files; an all/ subfolder is used if it exists
+algo_root: /path/to/tracker_eval_root    # tracking predictions: <algo_root>/tracking_all/<folder>/<video_id>.txt
+tracking_dir: null                       # optional: tracking folder used directly (same layout, <folder>/<video_id>.txt); wins over algo_root
+frame_base: 0                            # 0 = eval and tracking frames are 0-based (default, open point); 1 = both shifted by -1
 out_dir: /path/to/problem_out            # never inside the git repo
 window_frames: 30                        # +- frames around each swap/switch event for crops
 crop_size: 224                           # must stay 224 (kit loader)

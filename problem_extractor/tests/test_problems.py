@@ -1,5 +1,6 @@
 import unittest
 
+from problem_extractor.crops import label_for
 from problem_extractor.parsers import parse_tracking
 from problem_extractor.problems import build_problems, number_problems
 
@@ -51,6 +52,51 @@ class ProblemBuildingTest(unittest.TestCase):
         records, _ = build_problems(H.VID, "({99}, {7})", None, None, "Recall Missed GT ids (due to coverage) : 7\n", self.tracking)
         self.assertEqual(records[0]["hypo_ids"], [99])  # associated hypo that is not in the tracking file
         self.assertEqual(records[0]["boxes"], [])
+
+    def test_frame_base_one_shifts_eval_frames(self):
+        records, info = build_problems(H.VID, H.ASSOC, "11: 7-->8\n1: 7-->8\n", "11 7\n", None, self.tracking, 1)
+        frames = sorted(r["frame"] for r in records)
+        self.assertEqual(frames, [0, 10, 10])   # switch 1 -> 0; switch and swap at 11 -> 10
+        self.assertEqual(info["warnings"], [])
+
+    def test_frame_base_one_drops_event_before_zero(self):
+        records, info = build_problems(H.VID, H.ASSOC, "0: 7-->8\n", None, None, self.tracking, 1)
+        self.assertEqual(records, [])
+        self.assertEqual(len(info["warnings"]), 1)
+
+
+class LabelTest(unittest.TestCase):
+    """Identity label per problem (item 6) and the several-GT switch case (item 7)."""
+
+    def _problem(self, ptype, gts, hypo_ids=(7,), frame=10):
+        return {"problem_id": f"101_{ptype}_1", "type": ptype, "frame": frame, "hypo_ids": list(hypo_ids),
+                "gt_ids": list(gts), "boxes": []}
+
+    def test_switch_single_gt_labels_every_crop(self):
+        self.assertEqual(label_for(self._problem("switch", [4], (7, 8))), ("4", "switch_gt", None))
+
+    def test_switch_several_common_gt_is_ambiguous_and_unlabelled(self):
+        identity, src, note = label_for(self._problem("switch", [1, 2], (7, 8)))
+        self.assertIsNone(identity)
+        self.assertEqual(src, "ambiguous")
+        self.assertIn("[1, 2]", note)
+
+    def test_switch_without_gt_is_unknown(self):
+        self.assertEqual(label_for(self._problem("switch", [], (7, 8)))[:2], (None, "unknown"))
+
+    def test_swap_uses_gt_of_its_hypo(self):
+        self.assertEqual(label_for(self._problem("swap", [1], (7,))), ("1", "swap_gt", None))
+
+    def test_swap_with_none_or_several_gt_is_unknown(self):
+        self.assertEqual(label_for(self._problem("swap", [], (7,)))[:2], (None, "unknown"))
+        self.assertEqual(label_for(self._problem("swap", [1, 2], (7,)))[:2], (None, "unknown"))
+
+    def test_built_switch_with_two_common_gt_gets_both_ids(self):
+        tracking, _ = parse_tracking(H.tracking_text())
+        records, _ = build_problems(H.VID, "({7}, {1,2})\n({8}, {1,2})\n", "10: 7-->8\n", None, None, tracking)
+        problems = number_problems(H.VID, records)
+        self.assertEqual(problems[0]["gt_ids"], [1, 2])
+        self.assertEqual(label_for(problems[0])[1], "ambiguous")
 
 
 if __name__ == "__main__":

@@ -1,13 +1,20 @@
 """Problem crop dataset (spec: docs/PROBLEM_PIPELINE.md section 3).
 
-Crops are taken for swap and switch problems only: frames within +-window of the event frame, for every involved
-hypothesis id, using the predicted box of the tracking file. Letterboxing reuses dataset_generator.geometry.letterbox_crop.
+Crops are taken for swap and switch problems only. For each problem and each involved hypothesis id, the frames within
++-window of the event frame that have a predicted box are cut. Every problem keeps its own copy of a crop: a crop used by
+two problems is written twice, under crops/<problem_id>/<hypo_id>/<frame>.jpg, and each copy is its own track.
+
+Identity label (per problem, applied to every crop of that problem):
+  switch: the switch's GT id if exactly one (label_source "switch_gt"); several -> null, "ambiguous"; none -> null, "unknown".
+  swap:   the GT id of the swap's hypothesis if exactly one (label_source "swap_gt"); several or none -> null, "unknown".
+Letterboxing reuses dataset_generator.geometry.letterbox_crop.
 """
 from __future__ import annotations
 
 import json
 import logging
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -22,31 +29,40 @@ CROP_TYPES = ("swap", "switch")
 JPEG_QUALITY = 95
 
 
-def _identity_note(h: int, gts: Set[int]) -> Tuple[Optional[str], Optional[str]]:
+def label_for(problem: dict) -> Tuple[Optional[str], str, Optional[str]]:
+    """(identity_id, label_source, note) for every crop of a swap or switch problem. note is None when labelled."""
+    pid, gts = problem["problem_id"], problem["gt_ids"]
+    if problem["type"] == "switch":
+        if len(gts) == 1:
+            return str(gts[0]), "switch_gt", None
+        if len(gts) > 1:
+            return None, "ambiguous", f"{pid}: several common GT ids {gts} (switch label not chosen)"
+        return None, "unknown", f"{pid}: no GT id for the switch"
     if len(gts) == 1:
-        return str(next(iter(gts))), None
+        return str(gts[0]), "swap_gt", None
     if not gts:
-        return None, "no GT association"
-    return None, f"several GT ids {sorted(gts)}"
+        return None, "unknown", f"{pid}: swap hypo has no GT association"
+    return None, "unknown", f"{pid}: swap hypo has several GT ids {gts}"
 
 
 def export_video_crops(video_id: str, video_file: Path, video_out: Path, problems: List[dict], tracking: TrackBoxes,
-                       identity_map: Dict[int, Set[int]], window: int, crop_size: int, min_box_px: int,
-                       source: dict) -> dict:
+                       window: int, crop_size: int, min_box_px: int, source: dict) -> dict:
     """Write crops and meta.json for one video. Returns the meta dict (also written to video_out/meta.json)."""
-    # 1. Requests: (hypo, frame) -> problems and event frames that want this crop.
-    req_problems: Dict[Tuple[int, int], Set[str]] = {}
-    req_events: Dict[Tuple[int, int], Set[int]] = {}
+    # 1. Requests: one per (problem, hypo, frame). pids_of maps (hypo, frame) to the problems that want that box.
+    event_of: Dict[str, int] = {}
+    wanted: Dict[Tuple[str, int], List[int]] = {}
+    pids_of: Dict[Tuple[int, int], Set[str]] = {}
     for p in problems:
         if p["type"] not in CROP_TYPES:
             continue
         ev = p["frame"]
-        for h in p["hypo_ids"]:
-            for f in range(max(0, ev - window), ev + window + 1):
-                if f not in tracking.get(h, {}):
-                    continue
-                req_problems.setdefault((h, f), set()).add(p["problem_id"])
-                req_events.setdefault((h, f), set()).add(ev)
+        event_of[p["problem_id"]] = ev
+        for h in sorted(set(p["hypo_ids"])):
+            frames = [f for f in range(max(0, ev - window), ev + window + 1) if f in tracking.get(h, {})]
+            if frames:
+                wanted[(p["problem_id"], h)] = frames
+            for f in frames:
+                pids_of.setdefault((h, f), set()).add(p["problem_id"])
 
     cap = cv2.VideoCapture(str(video_file))
     if not cap.isOpened():
@@ -54,81 +70,90 @@ def export_video_crops(video_id: str, video_file: Path, video_out: Path, problem
     img_w, img_h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
 
+    # 2. Accept or reject each box once (rejection is a property of the box; problem_ids lists who asked for it).
     rejected: List[dict] = []
     accepted: Dict[Tuple[int, int], dict] = {}
-    for (h, f), pids in sorted(req_problems.items()):
-        x, y, w, hh = tracking[h][f]
-        box = {"x": x, "y": y, "w": w, "h": hh}
-        base = {"track_id": str(h), "frame": f, "bbox": [x, y, w, hh], "problem_ids": sorted(pids)}
-        if min(w, hh) < min_box_px:
+    for (h, f), pids in sorted(pids_of.items()):
+        b = tracking[h][f]
+        box = {"x": b.x, "y": b.y, "w": b.w, "h": b.h}
+        base = {"track_id": str(h), "frame": f, "bbox": [b.x, b.y, b.w, b.h], "problem_ids": sorted(pids)}
+        if min(b.w, b.h) < min_box_px:
             rejected.append({**base, "reason": "too_small"})
-            log.info("%s: skip hypo %d frame %d, box %.1fx%.1f < %d px", video_id, h, f, w, hh, min_box_px)
+            log.info("%s: skip hypo %d frame %d, box %.1fx%.1f < %d px", video_id, h, f, b.w, b.h, min_box_px)
         elif is_cut_by_edge(box, img_w, img_h):
             rejected.append({**base, "reason": "cut_by_edge"})
         else:
-            accepted[(h, f)] = {"box": box, **base}
+            accepted[(h, f)] = {"box": box, "bbox": base["bbox"], "pids": pids}
 
-    # 2. Decode the video once, sequentially, and cut the accepted frames.
-    needed = {f for (_, f) in accepted}
-    by_frame: Dict[int, List[Tuple[int, int]]] = {}
-    for key in accepted:
-        by_frame.setdefault(key[1], []).append(key)
+    # 3. Decode the video once, sequentially; write one copy of each accepted crop per requesting problem.
+    labels = {p["problem_id"]: label_for(p) for p in problems if p["type"] in CROP_TYPES}
+    by_frame: Dict[int, List[int]] = {}
+    for (h, f) in accepted:
+        by_frame.setdefault(f, []).append(h)
     decoded: Set[int] = set()
     kept: List[dict] = []
-    if needed:
-        max_f = max(needed)
+    if accepted:
+        max_f = max(by_frame)
         idx = 0
         while idx <= max_f:
             ok, img = cap.read()
             if not ok:
                 break
-            for (h, f) in by_frame.get(idx, []):
-                rec = accepted[(h, f)]
+            for h in sorted(by_frame.get(idx, [])):
+                rec = accepted[(h, idx)]
                 crop, _, pad_x, pad_y = letterbox_crop(img, rec["box"], crop_size)
-                rel = f"crops/{h}/{f}.jpg"
-                (video_out / "crops" / str(h)).mkdir(parents=True, exist_ok=True)
-                if not cv2.imwrite(str(video_out / rel), crop, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
-                    raise RuntimeError(f"cannot write {video_out / rel}")
-                events = sorted(req_events[(h, f)])
-                nearest = min(events, key=lambda e: (abs(f - e), e))
-                kept.append({
-                    "track_id": str(h), "frame": f, "crop_file": rel,
-                    "problem_ids": rec["problem_ids"],
-                    "frame_offset_to_event": f - nearest,
-                    "bbox": rec["bbox"],
-                    "crop_transform": {"pad_x": pad_x, "pad_y": pad_y},
-                    "role": "event" if f in events else "window",
-                    **({"timestamp_s": round(idx / fps, 6)} if fps > 0 else {}),
-                })
-                decoded.add(f)
+                for pid in sorted(rec["pids"]):
+                    rel = f"crops/{pid}/{h}/{idx}.jpg"
+                    (video_out / "crops" / pid / str(h)).mkdir(parents=True, exist_ok=True)
+                    if not cv2.imwrite(str(video_out / rel), crop, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
+                        raise RuntimeError(f"cannot write {video_out / rel}")
+                    ev = event_of[pid]
+                    identity, src, _ = labels[pid]
+                    kept.append({
+                        "problem_id": pid, "hypo_id": h, "frame": idx, "crop_file": rel,
+                        "identity_id": identity, "label_source": src,
+                        "frame_offset_to_event": idx - ev,
+                        "bbox": rec["bbox"],
+                        "crop_transform": {"pad_x": pad_x, "pad_y": pad_y},
+                        "role": "event" if idx == ev else "window",
+                        **({"timestamp_s": round(idx / fps, 6)} if fps > 0 else {}),
+                    })
+                decoded.add(idx)
             idx += 1
     cap.release()
     for (h, f), rec in accepted.items():
         if f not in decoded:
-            rejected.append({"track_id": str(h), "frame": f, "bbox": rec["bbox"], "problem_ids": rec["problem_ids"],
-                             "reason": "frame_not_in_video"})
+            rejected.append({"track_id": str(h), "frame": f, "bbox": rec["bbox"],
+                             "problem_ids": sorted(rec["pids"]), "reason": "frame_not_in_video"})
             log.warning("%s: frame %d not in video (hypo %d)", video_id, f, h)
 
-    # 3. Tracks and meta.json.
-    identity_notes = []
-    tracks = []
-    per_track: Dict[int, List[dict]] = {}
+    # 4. One track per (problem, hypo) copy, and meta.json.
+    per_copy: Dict[Tuple[str, int], List[dict]] = {}
     for c in kept:
-        per_track.setdefault(int(c.pop("track_id")), []).append(c)
-    for h in sorted(per_track):
-        crops = sorted(per_track[h], key=lambda c: c["frame"])
-        gts = identity_map.get(h, set())
-        ident, note = _identity_note(h, gts)
-        if note:
-            identity_notes.append({"track_id": str(h), "identity_id": None, "reason": note, "gt_ids": sorted(gts)})
-            log.warning("%s: track %d identity_id set to null (%s)", video_id, h, note)
-        tracks.append({"track_id": str(h), "tracklet_id": f"{video_id}_{h}", "identity_id": ident, "crops": crops})
+        per_copy.setdefault((c["problem_id"], c["hypo_id"]), []).append(c)
+    tracks, identity_notes = [], []
+    label_counts: Counter = Counter()
+    for (pid, h) in sorted(per_copy):
+        crops = sorted(per_copy[(pid, h)], key=lambda c: c["frame"])
+        identity, src, note = labels[pid]
+        tid = f"{pid}_{h}"
+        if note is not None:
+            identity_notes.append({"track_id": tid, "problem_id": pid, "hypo_id": h, "identity_id": None,
+                                   "reason": note})
+            log.warning("%s: track %s identity_id set to null (%s)", video_id, tid, note)
+        for c in crops:
+            label_counts[c["label_source"]] += 1
+            c.pop("problem_id")
+            c.pop("hypo_id")
+        tracks.append({"track_id": tid, "tracklet_id": tid, "problem_id": pid, "hypo_id": h,
+                       "identity_id": identity, "label_source": src, "crops": crops})
 
     meta = {
         "video_id": video_id,
         "n_crops": len(kept),
         "n_tracks": len(tracks),
         "tracks": tracks,
+        "label_source_counts": dict(sorted(label_counts.items())),
         "rejected_crops": rejected,
         "identity_notes": identity_notes,
         "crop_params": {"size": crop_size, "window_frames": window, "min_box_px": min_box_px,

@@ -38,11 +38,17 @@ def write_video(path: Path) -> None:
     vw.release()
 
 
+def prediction_line(frame: int, hid: int, box: tuple) -> str:
+    """Exact line shape of the tracker export: frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy"""
+    x, y, w, h = box
+    return f"{frame} {hid} {x} {y} {w} {h} 0.9 car 1 2 [31 x: visibility {x} {y}] 1.5 -2.0 0.1 0.2"
+
+
 def tracking_text() -> str:
-    lines = ["# frame id x y w h conf -1 -1 -1"]
-    for hid, (x, y, w, h) in BOXES.items():
+    lines = ["# frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy"]
+    for hid, box in BOXES.items():
         for f in range(NF):
-            lines.append(f"{f} {hid} {x} {y} {w} {h} 1 -1 -1 -1")
+            lines.append(prediction_line(f, hid, box))
     return "\n".join(lines) + "\n"
 
 
@@ -68,8 +74,10 @@ def make_fixture(root: Path, with_video: bool = True) -> dict:
 
 
 def write_config(path: Path, paths: dict, out_dir: Path, **extra) -> Path:
+    """Config for the fixture: eval_all points at algo/eval_all (its all/ subfolder is used), tracking via algo_root."""
     import yaml
-    cfg = {"csv": str(paths["csv"]), "algo_root": str(paths["algo_root"]), "out_dir": str(out_dir),
+    cfg = {"csv": str(paths["csv"]), "eval_all": str(paths["algo_root"] / "eval_all"),
+           "algo_root": str(paths["algo_root"]), "out_dir": str(out_dir), "frame_base": 0,
            "window_frames": 2, "crop_size": 224, "min_box_px": 32, "video_ids": None, "overwrite": False}
     cfg.update(extra)
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
