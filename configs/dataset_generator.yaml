@@ -1,0 +1,56 @@
+# Config for dataset_generator (spec: docs/DATASET_PIPELINE.md).
+# Paths are placeholders: set dataset_root to the dataset server mount on the machine that runs this.
+dataset_root: /path/to/dataset_server/root      # contains videos/, annotations/, calibration/
+out_dir: /path/to/output/car_crops_v0           # never inside the git repo
+seed: 42
+mode: dry_run                                    # dry_run | full. dry_run: scan + selection + stats, no crops written
+max_videos: null                                 # null = all usable videos
+
+crop:
+  size: 224                                      # square output, letterboxed (padded, not stretched)
+  min_box_px: 32                                 # width AND height must be >= this
+  jpeg_quality: 95
+  write_rejected_crops: false                    # if true, rejected crops also go to rejected/ (never read by loader)
+
+geometry:
+  ground_convention: snippet                     # snippet | alternative
+  #   snippet:     verge ground_x = x + w/4,  central ground_x = x + 3w/4   (spec section 3, default)
+  #   alternative: fractions below (existing get_distance_from_camera: 0.25/0.75 verge, 0.5 central)
+  alternative_fractions:
+    verge: 0.25                                  # open question 2; 0.75 for verge approach
+    central: 0.5
+  cut_by_edge_action: reject                     # reject (spec table, default) | keep_unreliable
+  ignore_test: center                            # vehicle box is in an ignore zone if its centre is inside it
+  # ground_y = y + h (box bottom)
+  distance_max_m: 50.0
+  plane_normal: [0, 0, 1]                        # road plane z=0 through the origin
+  # Calibration parameter names (MESTA). ASSUMED names, verify against a real calibration sample.
+class_map:                                       # CVAT label -> class used by the pipeline (lower-cased keys)
+  car: car
+  van: car                                       # open question 3, default yes; set to 'van' to drop vans
+  simple van: car
+  car_with_trailer: car
+  van_with_trailer: car
+  motorbike: motorbike
+  motorcycle: motorbike
+  bicycle: bicycle
+  bus: bus
+  truck: truck
+keep_classes: [car]
+ignore_labels: [zone_a_ignorer, ignore_region]   # boxes defining ignore zones (not vehicles)
+
+viewpoint:
+  speed_min_mps: 1.0
+  # Heading relative to the camera axis, folded to [0, 180] degrees: <= front_max -> front,
+  # >= rear_min -> rear, otherwise side. Values are config, see viewpoint.py.
+  front_max_deg: 45
+  rear_min_deg: 135
+
+fps:
+  source: video                                  # video (cv2 CAP_PROP_FPS) | config
+  config_fps: null                               # used when source == config
+
+# Optional per-video metadata (site, country, orient, pov, time). Keys omitted here stay out of meta.json.
+video_metadata: {}
+#  example:
+#  <video_id>: {site: "...", country: "...", orient: "...", pov: "...", time: "..."}

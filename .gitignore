@@ -2,3 +2,6 @@ data/
 __pycache__/
 *.pt
 *.onnx
+.venv/
+dataset_generator/out/
+reid_eval_kit/**/__pycache__/
