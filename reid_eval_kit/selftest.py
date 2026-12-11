@@ -2,17 +2,44 @@
 """Self-test of the evaluation kit on synthetic data (no dataset, no model needed): builds a fake dataset, a split and the templates of
 three fake models, runs the whole evaluation and the model comparison, and checks the outputs.   python selftest.py [--workdir DIR]"""
 import argparse
-import shutil
 import sys
 import tempfile
 import zlib
 from pathlib import Path
 
+import numpy as np
+
 from make_split import main as make_split
 from reid_data import group_by_video, load_dataset_with_info
 from reid_eval.common import read_json, sha256_file
+from reid_eval.metrics import exact_auc
 from reid_eval.synthetic import make_fake_dataset, make_fake_templates
+from reid_eval.templates import load_video_npz, video_file
 from reid_eval.universal import run_all
+
+
+def brute_auc(p, n, chunk=512):
+    """AUC over all (positive, negative) pairs by direct comparison (ties count 1/2). No sorting."""
+    total = 0.0
+    for k in range(0, len(p), chunk):
+        pc = p[k:k + chunk, None]
+        total += float(np.sum((pc > n[None, :]) + 0.5 * (pc == n[None, :])))
+    return total / (len(p) * len(n))
+
+
+def template_pair_scores(tdir, vids):
+    """Positive and negative similarities of all within-video pairs, recomputed from the raw templates in float64."""
+    pos, neg = [], []
+    for vid in vids:
+        t = load_video_npz(video_file(tdir, "test", vid))
+        E = t["emb"].astype(np.float64)
+        E /= np.linalg.norm(E, axis=1, keepdims=True)
+        S = E @ E.T
+        same = t["tracklet_id"][:, None] == t["tracklet_id"][None, :]
+        iu = np.triu_indices(len(E), 1)
+        pos.append(S[iu][same[iu]])
+        neg.append(S[iu][~same[iu]])
+    return np.concatenate(pos), np.concatenate(neg)
 
 
 def main(argv=None):
@@ -37,6 +64,22 @@ def main(argv=None):
     for label, d in res["results"].items():
         assert (d / "v1__all_methods" / "report.md").exists(), label
     assert res["comparison"] and Path(res["comparison"]).exists()
+    # ---- metric values, not only files: the exact pooled AUC of model_b (letterbox) equals a brute-force AUC over all its test pairs
+    d = res["results"]["model_b__letterbox"]
+    headline_auc = read_json(d / "v1" / "summary.json")["headline"]["pooled"]["auc"]["value"]
+    acc_dir = d / "v1" / "acc" / "test"
+    stored = [np.load(p) for p in sorted(acc_dir.glob("*.npz"))]
+    brute_stored = brute_auc(np.concatenate([z["score_pos"] for z in stored]).astype(np.float64),
+                             np.concatenate([z["score_neg"] for z in stored]).astype(np.float64))
+    assert abs(brute_stored - headline_auc) < 1e-9, ("stored-score AUC", brute_stored, headline_auc)
+    assert abs(exact_auc(np.concatenate([z["score_pos"] for z in stored]), np.concatenate([z["score_neg"] for z in stored]))
+               - brute_stored) < 1e-9
+    p64, n64 = template_pair_scores(templates / "model_b__letterbox", split["test"])
+    brute_tpl = brute_auc(p64, n64)
+    # float32 rounding of the stored similarities can flip a near-tie: the template recomputation agrees to 1e-6, not 1e-9
+    assert abs(brute_tpl - headline_auc) < 1e-6, ("template AUC", brute_tpl, headline_auc)
+    print(f"metric check: exact pooled AUC {headline_auc:.10f} = brute force over stored scores ({brute_stored:.10f}) "
+          f"and over templates recomputed in float64 ({brute_tpl:.10f})")
     print("results:", out)
     print("comparison:", res["comparison"])
     print("SELFTEST OK")

@@ -10,7 +10,9 @@ from pathlib import Path
 from reid_data import load_dataset_with_info, group_by_video
 from .common import sha256_file
 
-DEFAULT_CRITERIA = {"min_tracklets": 2, "min_crops_per_tracklet": 2, "min_crops": 20, "require_calibration": True}
+# require_calibration: off by default. Without calibration only the delta-position and delta-azimuth bins are "unknown" for the video
+# (see calibration_warnings); the plain, per-video, per-site and site-matching evaluations do not use them at all.
+DEFAULT_CRITERIA = {"min_tracklets": 2, "min_crops_per_tracklet": 2, "min_crops": 20, "require_calibration": False}
 
 
 def crops_fingerprint(by_video, video_ids) -> str:
@@ -54,6 +56,44 @@ def eligible_videos(records, infos, criteria):
         else:
             ok.append(vid)
     return ok, why
+
+
+def pair_counts(records):
+    """(positive, negative) within-video pair counts of the records, with the GT identity (identity_id) as the label."""
+    pos = neg = 0
+    for recs in group_by_video(records).values():
+        c = collections.Counter(r.identity_id for r in recs)
+        n = len(recs)
+        p = sum(k * (k - 1) // 2 for k in c.values())
+        pos += p
+        neg += n * (n - 1) // 2 - p
+    return pos, neg
+
+
+def split_problems(split, records, sets=("validation", "test")):
+    """Reasons why the given sets of a split cannot be evaluated (empty set, or no positive / negative pairs). [] if usable."""
+    by_video = group_by_video(records)
+    problems = []
+    for s in sets:
+        ids = list(split.get(s, []))
+        if not ids:
+            problems.append(f"{s}: the split has no videos")
+            continue
+        pos, neg = pair_counts([r for v in ids for r in by_video.get(v, [])])
+        if pos == 0:
+            problems.append(f"{s}: 0 positive pairs (no vehicle has two or more crops in these {len(ids)} videos)")
+        if neg == 0:
+            problems.append(f"{s}: 0 negative pairs (needs at least two vehicles in one video)")
+    return problems
+
+
+def calibration_warnings(split, infos):
+    """Warnings for the videos of the split without calibration: the calibration-based bins are 'unknown' for them."""
+    ids = [v for s in ("validation", "test") for v in split.get(s, []) if v in infos and not infos[v].calibration_available]
+    if not ids:
+        return []
+    return [f"{len(ids)} video(s) without calibration ({', '.join(ids[:5])}{' ...' if len(ids) > 5 else ''}): their delta-position and "
+            f"delta-azimuth bins are 'unknown'; the other variants do not use them"]
 
 
 def choose(eligible, sites, n_val, n_test, seed, max_overshoot=0.5):
@@ -105,8 +145,10 @@ def build_split(data_root, version="v1", seed=0, n_val=30, n_test=150, criteria=
     by_video = group_by_video(records)
 
     def counts(ids):
-        return {"videos": len(ids), "tracklets": len({r.tracklet_id for v in ids for r in by_video[v]}),
-                "crops": sum(len(by_video[v]) for v in ids)}
+        pos, neg = pair_counts([r for v in ids for r in by_video.get(v, [])])
+        return {"videos": len(ids), "tracklets": len({r.tracklet_id for v in ids for r in by_video.get(v, [])}),
+                "crops": sum(len(by_video.get(v, [])) for v in ids), "positive_pairs": pos, "negative_pairs": neg}
+    warnings = warnings + calibration_warnings({"validation": val, "test": test}, infos)
 
     summary = data_root / "summary.json"
     return {

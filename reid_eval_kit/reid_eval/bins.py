@@ -70,15 +70,16 @@ class Bins:
             assert np.all(np.diff(e) > 0), "bin edges must increase"
         return b
 
-    # number of KNOWN bins per axis; each axis also has an "unknown" bin at the last index (except occlusion)
+    # number of KNOWN bins per axis. Every axis has an extra "unknown" bin at the last index: delta position / azimuth / keypoints when the
+    # information is missing, occlusion when neither occluded_annot nor overlap_by_closer_box is available for one of the two crops.
     @property
     def n_known(self):
-        return (len(self.pos_edges) - 1, len(self.az_edges) - 1, 3, len(self.kp_edges) - 1)
+        return (len(self.pos_edges) - 1, len(self.az_edges) - 1, len(self.occ_names), len(self.kp_edges) - 1)
 
     @property
-    def cell_shape(self):  # (P+1, A+1, 3, K+1)
+    def cell_shape(self):  # (P+1, A+1, O+1, K+1)
         p, a, o, k = self.n_known
-        return (p + 1, a + 1, o, k + 1)
+        return (p + 1, a + 1, o + 1, k + 1)
 
     @property
     def n_cells(self):
@@ -118,7 +119,7 @@ class Bins:
         if axis == "delta_azimuth":
             return edge_labels(self.az_edges) + ["unknown"]
         if axis == "occlusion":
-            return list(self.occ_names)
+            return list(self.occ_names) + ["unknown"]
         if axis == "keypoint_iou":
             return edge_labels(self.kp_edges) + ["unknown"]
         if axis == "min_visible_keypoints":
@@ -126,4 +127,4 @@ class Bins:
         raise KeyError(axis)
 
     def is_unknown(self, axis, idx):
-        return axis != "occlusion" and idx == len(self.labels(axis)) - 1
+        return idx == len(self.labels(axis)) - 1

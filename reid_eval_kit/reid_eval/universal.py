@@ -17,8 +17,11 @@ from .all_methods import build_all_methods
 from .common import read_json, sha256_file
 from .model_compare import build_model_comparison
 
-DEFAULT_VARIANTS = ("full", "plain", "thr-video", "thr-site", "site-gallery", "thr-global-oracle")
-ALL_VARIANTS = DEFAULT_VARIANTS + ("thr-video-oracle", "thr-site-oracle", "site-gallery-oracle")
+# Honest variants only. The oracle variants (thr-global-oracle, thr-video-oracle, thr-site-oracle, site-gallery-oracle) are optimistic
+# (thresholds tuned on the data they are measured on) and run ONLY when named with --variants.
+DEFAULT_VARIANTS = ("full", "plain", "thr-video", "thr-site", "site-gallery")
+ORACLE_VARIANTS = ("thr-global-oracle", "thr-video-oracle", "thr-site-oracle", "site-gallery-oracle")
+ALL_VARIANTS = DEFAULT_VARIANTS + ORACLE_VARIANTS
 
 
 def find_models(templates_dir):
@@ -64,6 +67,8 @@ def resolve_split(split_arg, templates_dir, manifests):
 def run_all(data, templates, out="results", split=None, models=None, variants=DEFAULT_VARIANTS, bins="configs/bins_v3.yaml", device=None,
             per_subset=True, match_sheets=True, site_queries=10, match_topk=10, all_modes=False, compare=True, reference=None, verbose=True):
     """Evaluate every model of the templates folder, then compare them. Returns {"results": {model_label: folder}, "comparison": path}."""
+    if split:   # an empty validation/test set is reported before the split/template checks
+        evaluation.require_nonempty(read_json(split))
     found = find_models(templates)
     if models:
         missing = [m for m in models if m not in found]
@@ -81,7 +86,8 @@ def run_all(data, templates, out="results", split=None, models=None, variants=DE
         # ---- preprocessing mode: all of them, or the best one on the VALIDATION videos
         if len(modes) > 1 and not all_modes:
             if all((d / "validation").is_dir() for d in modes.values()):
-                by_val = group_by_video(load_dataset(data, video_ids=split_json["validation"], verbose=False))
+                by_val = group_by_video(load_dataset(data, video_ids=split_json["validation"], verbose=False,
+                                                     check_files=False, sample_images=0))   # mode choice needs embeddings only
                 sel = evaluation.select_mode(list(modes.values()), split_json, by_val, device)
                 chosen = [sel["chosen"]]
                 if verbose:

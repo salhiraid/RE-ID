@@ -4,9 +4,10 @@ A *pack* is a dict of arrays with arbitrary leading dims L:
   h, hb    (L, 2, B)   similarity histograms, plain / object-balanced; axis -2: 0 = positive pairs, 1 = negative
   cnt,cntb (L, 2, Q)   pairs with similarity >= t_q (exact, counted with the real threshold)
   m1, m2   (L, 2)      sum of s and s^2 (plain);  m1b, m2b, nb: the same weighted (object-balanced)
-Per-cell histograms have B=200 bins over [-1, 1]; AUC/EER/best-TAR/quantiles are therefore accurate to
-about one bin (0.01); TAR/FAR at the thresholds are exact. The global 2,000-bin histogram is used for
-thresholds and for the global AUC.
+Per-cell histograms have B=200 bins over [-1, 1]; the AUC/EER/best-TAR/quantiles of the BIN tables are therefore accurate to
+about one bin (0.01); TAR/FAR/FP counts at the thresholds are exact. The headline, per-video and per-site AUC and EER are NOT
+computed from histograms: they come from the stored pair scores with exact_auc / exact_eer below (sorting, no binning).
+The 2,000-bin histogram is used for thresholds and for the ROC plot.
 """
 from __future__ import annotations
 
@@ -90,6 +91,47 @@ def threshold_for_far(neg_hist, target, lo=-1.0, hi=1.0):
     return float(lo + k * width - frac_above * width)
 
 
+def exact_auc(pos, neg, wpos=None, wneg=None):
+    """Exact ROC AUC from raw scores: P(score_pos > score_neg) + 1/2 P(tie), by sorting (rank statistic, no binning).
+
+    Optional non-negative weights per pair (object-balanced AUC). NaN if either class is empty."""
+    pos, neg = np.asarray(pos, np.float64), np.asarray(neg, np.float64)
+    wp = np.ones(len(pos)) if wpos is None else np.asarray(wpos, np.float64)
+    wn = np.ones(len(neg)) if wneg is None else np.asarray(wneg, np.float64)
+    if len(pos) == 0 or len(neg) == 0 or wp.sum() <= 0 or wn.sum() <= 0:
+        return float("nan")
+    order = np.argsort(neg, kind="stable")
+    ns = neg[order]
+    cw = np.concatenate([[0.0], np.cumsum(wn[order])])          # cw[k] = weight of the k lowest negatives
+    lo = np.searchsorted(ns, pos, side="left")                  # negatives strictly below each positive
+    hi = np.searchsorted(ns, pos, side="right")                 # negatives <= each positive
+    below, tie = cw[lo], cw[hi] - cw[lo]
+    return float(np.sum(wp * (below + 0.5 * tie)) / (wp.sum() * wn.sum()))
+
+
+def exact_eer(pos, neg, wpos=None, wneg=None):
+    """Exact equal error rate from raw scores, no interpolation.
+
+    Candidate thresholds are every distinct observed score t (a pair is accepted when score >= t). At each t,
+    FAR(t) = weight of negatives >= t / total negative weight and FRR(t) = weight of positives < t / total positive weight.
+    The EER is (FAR + FRR) / 2 at the candidate minimising |FAR - FRR| (the lowest such t if there is a tie)."""
+    pos, neg = np.asarray(pos, np.float64), np.asarray(neg, np.float64)
+    wp = np.ones(len(pos)) if wpos is None else np.asarray(wpos, np.float64)
+    wn = np.ones(len(neg)) if wneg is None else np.asarray(wneg, np.float64)
+    if len(pos) == 0 or len(neg) == 0 or wp.sum() <= 0 or wn.sum() <= 0:
+        return float("nan")
+    cand = np.unique(np.concatenate([pos, neg]))
+    o_p, o_n = np.argsort(pos, kind="stable"), np.argsort(neg, kind="stable")
+    cp = np.concatenate([[0.0], np.cumsum(wp[o_p])])
+    cn = np.concatenate([[0.0], np.cumsum(wn[o_n])])
+    kp = np.searchsorted(pos[o_p], cand, side="left")
+    kn = np.searchsorted(neg[o_n], cand, side="left")
+    frr = cp[kp] / wp.sum()
+    far = (wn.sum() - cn[kn]) / wn.sum()
+    k = int(np.argmin(np.abs(far - frr)))
+    return float((far[k] + frr[k]) / 2)
+
+
 def compute(pack, balanced=False, far_target=1e-2):
     """All headline metrics of a pack (any leading dims). `balanced` selects the object-balanced version."""
     h = pack["hb" if balanced else "h"]
@@ -112,6 +154,7 @@ def compute(pack, balanced=False, far_target=1e-2):
         out[f"{name}_p95"] = hist_quantile(hh, 0.95)
     Wp, Wn = (pack["nb"][..., 0], pack["nb"][..., 1]) if balanced else (P, N)
     for q in range(cnt.shape[-1]):
+        out[f"fp_q{q}"] = pack["cnt"][..., 1, q]          # raw count of accepted NEGATIVE pairs (false positives), never weighted
         out[f"tar_q{q}"] = _div(cnt[..., 0, q], Wp)
         out[f"far_q{q}"] = _div(cnt[..., 1, q], Wn)
         out[f"frr_q{q}"] = 1 - out[f"tar_q{q}"]

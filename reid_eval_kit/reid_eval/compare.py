@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from . import metrics as M
-from .aggregate import AXES, Aggregation, ci, named, resample_pack, load_summaries
+from .aggregate import AXES, EXACT_KEYS, Aggregation, ci, exact_metrics, named, resample_pack, load_summaries
 from .bins import Bins
 from .common import read_json
 
@@ -68,6 +68,10 @@ def compare(dir_a, dir_b, bins_path=None):
                 va, vb = np.atleast_1d(ma[k]), np.atleast_1d(mb[k])
                 lo, hi = ci(bb[k] - ba[k], bins.boot_level)
                 lo, hi = np.atleast_1d(lo), np.atleast_1d(hi)
+                if k in EXACT_KEYS and not keep:   # overall AUC/EER: exact from the pair scores; no bootstrap CI (histograms would be approximate)
+                    va = np.array([exact_metrics(a.s, bal)[k]])
+                    vb = np.array([exact_metrics(b.s, bal)[k]])
+                    lo = hi = np.array([np.nan])
                 for i, lab in enumerate(labels):
                     rows.append({"axis": AXES[keep[0]] if keep else "all", "bin": lab or "all", "version": version, "metric": k,
                                  "model_a": va[i], "model_b": vb[i], "diff_b_minus_a": vb[i] - va[i], "ci_lo": lo[i], "ci_hi": hi[i],

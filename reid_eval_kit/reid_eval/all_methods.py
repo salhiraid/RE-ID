@@ -30,13 +30,13 @@ BLUE, ORANGE, AQUA, VIOLET = "#2a78d6", "#eb6834", "#1baf7a", "#4a3aa7"
 # key, folder suffixes (first existing wins), label, short label, matching, colour, oracle
 METHODS = (
     ("global", ("__plain", ""), "Global threshold (validation)", "Global threshold", "within each video", BLUE, False),
-    ("global-oracle", ("__thr-global-oracle",), "Global threshold ORACLE, set on all test videos (optimistic)", "Global, oracle", "within each video", BLUE, True),
+    ("global-oracle", ("__thr-global-oracle",), "Global threshold, oracle (optimistic): set on all test videos", "Global, oracle", "within each video", BLUE, True),
     ("thr-video", ("__thr-video",), "Threshold per video (held out)", "Threshold per video", "within each video", ORANGE, False),
     ("thr-site", ("__thr-site",), "Threshold per site (held out, leave-one-video-out)", "Threshold per site", "within each video", AQUA, False),
     ("site-gallery", ("__site-gallery",), "Site matching: gallery = whole site, threshold per site (held out)", "Site matching", "whole-site gallery (cross-video pairs = negatives)", VIOLET, False),
-    ("thr-video-oracle", ("__thr-video-oracle",), "Threshold per video ORACLE (optimistic)", "Per video, oracle", "within each video", ORANGE, True),
-    ("thr-site-oracle", ("__thr-site-oracle",), "Threshold per site ORACLE (optimistic)", "Per site, oracle", "within each video", AQUA, True),
-    ("site-gallery-oracle", ("__site-gallery-oracle",), "Site matching ORACLE (optimistic)", "Site matching, oracle", "whole-site gallery (cross-video pairs = negatives)", VIOLET, True),
+    ("thr-video-oracle", ("__thr-video-oracle",), "Threshold per video, oracle (optimistic)", "Per video, oracle", "within each video", ORANGE, True),
+    ("thr-site-oracle", ("__thr-site-oracle",), "Threshold per site, oracle (optimistic)", "Per site, oracle", "within each video", AQUA, True),
+    ("site-gallery-oracle", ("__site-gallery-oracle",), "Site matching, oracle (optimistic)", "Site matching, oracle", "whole-site gallery (cross-video pairs = negatives)", VIOLET, True),
 )
 
 
@@ -364,11 +364,11 @@ def build_all_methods(model_dir, split_version="v1"):
     s0 = methods[0].summary
     L = [f"# All evaluation methods side by side: {s0.get('model_name')} / {s0.get('preproc_mode')}", "",
          f"Split `{s0.get('split_version')}`. Averages are over **sites** (each site counts once; ± = std over sites); every site's number is first "
-         "computed on all its pairs. Curves only (no heatmaps). Dashed lines / hollow markers = ORACLE methods (thresholds tuned on the data they are "
+         "computed on all its pairs. Curves only (no heatmaps). Dashed lines / hollow markers = oracle, optimistic methods (thresholds tuned on the data they are "
          "measured on: optimistic upper bounds).", "",
          "## Methods", "",
          _md_table(pd.DataFrame([{"method": m.short, "threshold": ("per site" if "site" in m.key else "per video" if "video" in m.key else "one global, from validation")
-                                  + (" (ORACLE)" if m.oracle else " (held out)" if m.key != "global" else ""),
+                                  + (" (oracle, optimistic)" if m.oracle else " (held out)" if m.key != "global" else ""),
                                   "matching (pairs)": m.matching, "folder": m.dir.name} for m in methods])),
          "**Read the comparison with care.** The methods do not evaluate exactly the same pairs: the held-out per-video protocol only evaluates pairs "
          "inside each half of a video; *site matching* adds every cross-video pair of the site as a NEGATIVE (the dataset has no identity link between "

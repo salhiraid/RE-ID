@@ -204,8 +204,8 @@ def build_model_comparison(results_root, split_version="v1", models=None, method
                     for n in order:
                         r = d.loc[f"tar_at_{n}"]
                         row[f"ΔTAR @ {pretty(n)}"] = f"{r.diff_b_minus_a:+.3f} [{r.ci_lo:+.3f}, {r.ci_hi:+.3f}]" + (" *" if r.ci_excludes_0 else "")
-                    r = d.loc["auc"]
-                    row["ΔAUC"] = f"{r.diff_b_minus_a:+.4f} [{r.ci_lo:+.4f}, {r.ci_hi:+.4f}]" + (" *" if r.ci_excludes_0 else "")
+                    r = d.loc["auc"]   # exact AUC difference; no bootstrap CI is computed for it (see compare.py)
+                    row["ΔAUC (exact, no CI)"] = f"{r.diff_b_minus_a:+.4f}"
                     rows.append(row)
                 lines += [f"**Paired bootstrap vs `{reference}`** (same video resamples; * = 95% CI excludes 0)", "", _md_table(pd.DataFrame(rows))]
             lines += [f"*{n}*" for n in notes] + ([""] if notes else [])

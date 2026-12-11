@@ -8,7 +8,8 @@ import argparse
 import sys
 
 from reid_eval.common import read_json, write_json_atomic
-from reid_eval.split import build_split
+from reid_data import load_dataset_with_info
+from reid_eval.split import build_split, split_problems
 
 
 def main(argv=None):
@@ -22,7 +23,8 @@ def main(argv=None):
     ap.add_argument("--min-tracklets", type=int, default=2)
     ap.add_argument("--min-crops-per-tracklet", type=int, default=2)
     ap.add_argument("--min-crops", type=int, default=20)
-    ap.add_argument("--no-require-calibration", action="store_true")
+    ap.add_argument("--require-calibration", action="store_true",
+                    help="only videos with calibration are eligible (default: not required; their delta-position/azimuth bins are 'unknown')")
     ap.add_argument("--created", default=None, help="fixed timestamp (only to make two runs byte-identical)")
     ap.add_argument("--check", action="store_true", help="re-derive the split and compare to --out (ignoring `created`)")
     a = ap.parse_args(argv)
@@ -30,7 +32,14 @@ def main(argv=None):
     version = a.version or (a.out.rsplit("eval_split_", 1)[-1].rsplit(".json", 1)[0] if "eval_split_" in a.out else "v1")
     split = build_split(a.data, version=version, seed=a.seed, n_val=a.n_val, n_test=a.n_test, created=a.created,
                         criteria={"min_tracklets": a.min_tracklets, "min_crops_per_tracklet": a.min_crops_per_tracklet,
-                                  "min_crops": a.min_crops, "require_calibration": not a.no_require_calibration})
+                                  "min_crops": a.min_crops, "require_calibration": a.require_calibration})
+    problems = split_problems(split, load_dataset_with_info(a.data, verbose=False, check_files=False, sample_images=0)[0])
+    if problems or not split["validation"] or not split["test"]:
+        for p in problems or ["the split is empty"]:
+            print(f"ERROR: {p}", file=sys.stderr)
+        print(f"ERROR: no split written ({a.out}): {split['n_videos_eligible']} eligible of {split['n_videos_total']} videos, "
+              f"counts={split['counts']}. Relax the criteria or fix the dataset.", file=sys.stderr)
+        return 1
     for w in split["warnings"]:
         print(f"\n*** WARNING: {w}\n", file=sys.stderr)
     print(f"eligible {split['n_videos_eligible']}/{split['n_videos_total']} videos; site_disjoint={split['site_disjoint']}; "

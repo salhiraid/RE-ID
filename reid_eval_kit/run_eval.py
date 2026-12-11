@@ -7,7 +7,8 @@
   python run_eval.py --compare results/ [--split-version v1] [--models a b] [--reference a]    # comparison tables/curves only
   python run_eval.py --list templates/                                                          # what was found
 
-Variants: full plain thr-video thr-site site-gallery thr-global-oracle (default) and the optimistic thr-video-oracle thr-site-oracle site-gallery-oracle.
+Variants: full plain thr-video thr-site site-gallery (default). The optimistic oracle variants (thr-global-oracle thr-video-oracle thr-site-oracle
+site-gallery-oracle) run only when named in --variants.
 The templates must have been made with the SAME split file (give it with --split, or copy it into the templates folder).
 """
 import argparse
@@ -54,8 +55,12 @@ def main(argv=None):
         return 0 if path else 1
     if not (a.data and a.templates):
         ap.error("--data and --templates are required (or use --compare / --list)")
-    res = run_all(a.data, a.templates, a.out, a.split, a.models, a.variants, a.bins, a.device, not a.no_per_subset, not a.no_match_sheets,
-                  a.site_queries, a.match_topk, a.all_modes, not a.no_compare, a.reference)
+    try:
+        res = run_all(a.data, a.templates, a.out, a.split, a.models, a.variants, a.bins, a.device, not a.no_per_subset, not a.no_match_sheets,
+                      a.site_queries, a.match_topk, a.all_modes, not a.no_compare, a.reference)
+    except ValueError as e:   # e.g. an empty validation/test set or no positive/negative pairs: a clear message and a non-zero exit
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
     print("\nDONE")
     for label, d in res["results"].items():
         print(f"  {label}: {d / (res['version'] + '__all_methods') / 'report.md'}")

@@ -5,7 +5,7 @@ version: v1
 
 delta_position_m: [0, 1, 3, 5, 10, 20, 40, .inf]       # |pos1 - pos2| on position_road_m[:2], reliable positions only
 delta_azimuth_deg: [0, 5, 10, 20, 45, 90, 180]          # |a1 - a2| wrapped to 0..180
-occlusion: [both_visible, one_occluded, both_occluded]  # number of occluded crops in the pair
+occlusion: [both_visible, one_occluded, both_occluded]  # number of occluded crops in the pair   # an 'unknown' bin is added by the code: pairs with a crop whose occlusion is not known (no occluded_annot and no overlap_by_closer_box)
 shared_keypoints_iou: [0, 0.25, 0.5, 0.75, 1.0]         # visible in both / visible in either
 min_visible_keypoints: [0, 4, 8, 12, 16, .inf]          # secondary keypoint breakdown: min over the two crops
 

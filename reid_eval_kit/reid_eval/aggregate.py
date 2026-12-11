@@ -23,6 +23,8 @@ import pandas as pd
 from . import metrics as M
 from .bins import AXES, Bins, N_FINE
 
+EXACT_KEYS = ("auc", "eer")   # computed from the stored pair scores (exact), never from histograms, in the headline / video / site rows
+
 HEATMAPS = (("delta_position", "delta_azimuth"), ("delta_position", "keypoint_iou"),
             ("delta_azimuth", "keypoint_iou"), ("occlusion", "keypoint_iou"))
 AXIS_KEEPS = [(a,) for a in range(4)]
@@ -103,7 +105,8 @@ class VideoSummary:
         self.packs = {k: reduce_pack(cells, bins, k) for k in PACK_KEEPS}
         self.objs = {k: objects_support(acc, bins, k) for k in PACK_KEEPS + [FULL]}
         for k in ("fine", "fine_bal", "kpmin_hist", "kpmin_cnt", "pair_a", "pair_b", "pair_med", "pair_max", "obj_n",
-                  "obj_tar_num", "obj_tar_den", "obj_low_sim", "obj_low_uid", "thresholds"):
+                  "obj_tar_num", "obj_tar_den", "obj_low_sim", "obj_low_uid", "thresholds",
+                  "score_pos", "score_neg", "weight_pos", "weight_neg"):
             setattr(self, k, acc[k])
         self.fail = {k: v for k, v in acc.items() if k.startswith("fail_")}
         # thresholds actually applied in this video: one row per fold (a single row unless held-out per-video thresholds)
@@ -111,9 +114,22 @@ class VideoSummary:
         self.obj_fold = acc["obj_fold"] if "obj_fold" in acc else np.zeros(self.n_objects, np.int64)
         self.strict_idx = bins.strict_idx
 
+    def fp_counts(self):
+        """Accepted negative pairs of this video at every operating point (exact integers), in op_names order."""
+        return self.packs[()]["cnt"][1]
+
     def strict_thr_of_pairs(self):
         """The strict-FAR threshold that applied to each object pair of `pair_*` (pairs never straddle two folds)."""
         return self.thr_table[self.obj_fold[self.pair_a], self.strict_idx]
+
+
+def exact_metrics(summaries, balanced=False):
+    """Exact AUC and EER over every evaluated pair of the given videos (object-balanced: with the stored pair weights)."""
+    ps = np.concatenate([s.score_pos for s in summaries]) if summaries else np.zeros(0, np.float32)
+    ns = np.concatenate([s.score_neg for s in summaries]) if summaries else np.zeros(0, np.float32)
+    wp = np.concatenate([s.weight_pos for s in summaries]) if balanced else None
+    wn = np.concatenate([s.weight_neg for s in summaries]) if balanced else None
+    return {"auc": M.exact_auc(ps, ns, wp, wn), "eer": M.exact_eer(ps, ns, wp, wn)}
 
 
 def load_summaries(paths, bins: Bins, thresholds: dict, check_thresholds=True):
@@ -153,7 +169,7 @@ def named(m, bins: Bins):
     """Rename tar_q0 -> tar_at_0.1pct, acc_q5 -> acc_at_th0.5, etc. (FAR thresholds first, then fixed thresholds)."""
     out = dict(m)
     for q, t in enumerate(bins.op_names):
-        for base in ("tar", "far", "frr", "acc", "bacc", "prec"):
+        for base in ("tar", "far", "frr", "acc", "bacc", "prec", "fp"):
             out[f"{base}_at_{t}"] = out.pop(f"{base}_q{q}")
     return out
 
@@ -196,6 +212,8 @@ def bin_table(bins: Bins, keep, pooled, stacked=None, counts=None, n_obj_pos=Non
         cols["supported"] = (mp["n_pos"] >= bins.min_pos_pairs) & (n_obj_pos.reshape(shape) >= bins.min_objects)
     else:
         cols["supported"] = mp["n_pos"] >= bins.min_pos_pairs
+    for n in names:   # exact FP counts (accepted negative pairs) at every operating point
+        cols[f"pooled_fp_at_{n}"] = mp[f"fp_at_{n}"]
     if stacked is not None:
         pv = named(M.compute(stacked, False, ft), bins)  # (V, *shape)
         gate = (pv["n_pos"] >= bins.vavg_pos) & (pv["n_neg"] >= bins.vavg_neg)
@@ -208,6 +226,8 @@ def bin_table(bins: Bins, keep, pooled, stacked=None, counts=None, n_obj_pos=Non
                 rm = named(M.compute(rs, bal, ft), bins)
                 for k in metric_names(bins):
                     cols[f"{pre}_{k}_lo"], cols[f"{pre}_{k}_hi"] = ci(rm[k], bins.boot_level)
+            for n in names:
+                cols[f"pooled_fp_at_{n}_lo"], cols[f"pooled_fp_at_{n}_hi"] = ci(rm_fp(rs, n, names), bins.boot_level)
             for k in [f"tar_at_{n}" for n in names] + ["auc"]:
                 cols[f"video_avg_{k}_lo"], cols[f"video_avg_{k}_hi"] = ci(video_avg(pv[k], gate, counts), bins.boot_level)
     if keep:
@@ -217,6 +237,11 @@ def bin_table(bins: Bins, keep, pooled, stacked=None, counts=None, n_obj_pos=Non
     else:
         df = pd.DataFrame({"bin": ["all"]})
     return pd.concat([df, pd.DataFrame({k: np.asarray(v).reshape(-1) for k, v in cols.items()})], axis=1)
+
+
+def rm_fp(rs, name, names):
+    """Bootstrap replicates of the exact FP count at operating point `name` (rs: resampled stacked pack)."""
+    return rs["cnt"][..., 1, names.index(name)]
 
 
 def kpmin_table(bins: Bins, summaries):
@@ -280,14 +305,22 @@ class Aggregation:
         row = self.table(()).iloc[0]
         names = self.bins.op_names
         out = {"object_balanced": {}, "pooled": {}, "video_averaged": {}}
+        exact = {"pooled": exact_metrics(self.s, False), "object_balanced": exact_metrics(self.s, True)}
         for k in metric_names(self.bins) + ["best_tar_far", "dprime"] + [f"frr_at_{n}" for n in names]:
             for name, pre in (("object_balanced", "balanced"), ("pooled", "pooled")):
+                if k in EXACT_KEYS:          # exact value from the stored pair scores; no bootstrap CI (see docs)
+                    out[name][k] = {"value": exact[name][k]}
+                    continue
                 e = {"value": float(row[f"{pre}_{k}"])}
                 if f"{pre}_{k}_lo" in row:
                     e["ci_lo"], e["ci_hi"] = float(row[f"{pre}_{k}_lo"]), float(row[f"{pre}_{k}_hi"])
                 out[name][k] = e
         if "video_avg_n_videos" in row:
+            vexact = self._exact_per_group([[v] for v in self.s])
             for k in metric_names(self.bins):
+                if k in EXACT_KEYS:
+                    out["video_averaged"][k] = {"value": vexact[k]}
+                    continue
                 e = {"value": float(row[f"video_avg_{k}"])}
                 if f"video_avg_{k}_lo" in row:
                     e["ci_lo"], e["ci_hi"] = float(row[f"video_avg_{k}_lo"]), float(row[f"video_avg_{k}_hi"])
@@ -295,14 +328,50 @@ class Aggregation:
             out["video_averaged"]["n_videos_used"] = int(row["video_avg_n_videos"])
         out["site_averaged"] = self.site_averaged()
         out["bin_balanced"] = self.bin_balanced()
+        out["false_positives"] = self.false_positives()
         out["support"] = {k: (int(row[k]) if k in row else None) for k in ("n_pos", "n_neg", "n_objects", "n_object_pairs")}
         out["far_targets"] = dict(zip(self.bins.thr_names, self.bins.far_targets))
         out["fixed_thresholds"] = dict(zip(self.bins.fixed_names, self.bins.fixed_thresholds))
         return out
 
+    def _exact_per_group(self, groups):
+        """Mean over the groups (videos or sites) with enough pairs of the exact per-group AUC / EER (pooled pairs of the group).
+        Returns {"auc": mean, "eer": mean, "n_used": int}; gate = the same minimum pair counts as the bin tables."""
+        vals = {k: [] for k in EXACT_KEYS}
+        for g in groups:
+            n_pos = sum(float(s.packs[()]["h"][0].sum()) for s in g)
+            n_neg = sum(float(s.packs[()]["h"][1].sum()) for s in g)
+            if n_pos < self.bins.vavg_pos or n_neg < self.bins.vavg_neg:
+                continue
+            e = exact_metrics(g, False)
+            for k in EXACT_KEYS:
+                vals[k].append(e[k])
+        out = {k: float(np.mean(v)) if v else float("nan") for k, v in vals.items()}
+        out["n_used"] = len(vals["auc"])
+        return out
+
+    def false_positives(self):
+        """Exact false-positive counts (accepted negative pairs) at every operating point: pooled total over the test videos, and the
+        mean / median over videos. The bootstrap CI of the pooled total resamples videos."""
+        names = self.bins.op_names
+        per_video = np.stack([s.fp_counts() for s in self.s]).astype(np.float64)       # (V, Q)
+        res = {"pooled_total": {}, "per_video_mean": {}, "per_video_median": {}, "n_videos": self.V}
+        pooled = self.pooled(())["cnt"][1].astype(np.float64)
+        rs = None
+        if self.use_ci:
+            rs = resample_pack(self.stacked(()), self.counts)["cnt"][..., 1, :]           # (B, Q)
+        for q, n in enumerate(names):
+            e = {"value": float(pooled[q])}
+            if rs is not None:
+                e["ci_lo"], e["ci_hi"] = (float(x) for x in ci(rs[:, q], self.bins.boot_level))
+            res["pooled_total"][n] = e
+            res["per_video_mean"][n] = {"value": float(per_video[:, q].mean())}
+            res["per_video_median"][n] = {"value": float(np.median(per_video[:, q]))}
+        return res
+
     def site_averaged(self):
         """Metric per SITE (pooled over the videos of the site), then the mean over sites with enough pairs. {} with < 2 sites.
-        CI: bootstrap over sites, only with >= MIN_VIDEOS_FOR_CI sites."""
+        AUC/EER: exact per site, no CI. Other metrics: CI by bootstrap over sites, only with >= MIN_VIDEOS_FOR_CI sites."""
         sites = sorted({v.site for v in self.s})
         if len(sites) < 2:
             return {}
@@ -310,8 +379,12 @@ class Aggregation:
         pv = named(M.compute(stacked, False, self.bins.best_far), self.bins)                    # (n_sites,)
         gate = (pv["n_pos"] >= self.bins.vavg_pos) & (pv["n_neg"] >= self.bins.vavg_neg)
         counts = bootstrap_counts(len(sites), self.bins.boot_resamples, self.bins.boot_seed + 1) if len(sites) >= MIN_VIDEOS_FOR_CI else None
+        sexact = self._exact_per_group([[v for v in self.s if v.site == st] for st in sites])
         out = {}
         for k in metric_names(self.bins):
+            if k in EXACT_KEYS:
+                out[k] = {"value": sexact[k]}
+                continue
             mean, _ = video_avg(pv[k], gate)
             e = {"value": float(mean)}
             if counts is not None:
@@ -363,9 +436,13 @@ class Aggregation:
         agg = Aggregation(summaries, self.bins, self.thresholds)
         t = agg.table(()).iloc[0]
         names = self.bins.op_names
+        ex, exb = exact_metrics(summaries, False), exact_metrics(summaries, True)
         row = {"n_videos": len(summaries), "n_objects": int(sum(s.n_objects for s in summaries)),
                "n_crops": int(sum(s.n_crops for s in summaries)), "n_pos": int(t["n_pos"]), "n_neg": int(t["n_neg"]),
-               "auc": t["pooled_auc"], "eer": t["pooled_eer"]}
+               "auc": ex["auc"], "eer": ex["eer"], "balanced_auc": exb["auc"], "balanced_eer": exb["eer"]}
+        fp = sum(s.fp_counts() for s in summaries)
+        for q, n in enumerate(names):
+            row[f"fp_at_{n}"] = int(fp[q])
         for n in names:
             row[f"tar_at_{n}"] = t[f"pooled_tar_at_{n}"]
             if f"balanced_tar_at_{n}_lo" in t:

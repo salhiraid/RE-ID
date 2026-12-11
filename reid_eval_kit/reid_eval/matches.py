@@ -12,6 +12,7 @@ Tiles are drawn as stored (224x224 letterbox), not unpadded.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import cv2
@@ -28,14 +29,22 @@ def _slug(name):
 
 
 class _Tiles:
+    """Image tiles of crops. Only the match images read the JPEGs (the metrics never do); a missing JPEG gives a grey tile and one warning."""
+
     def __init__(self, tile):
-        self.tile, self.cache = tile, {}
+        self.tile, self.cache, self.missing = tile, {}, 0
 
     def get(self, rec):
         t = self.cache.get(rec.crop_uid)
         if t is None:
             img = cv2.imread(str(rec.path), cv2.IMREAD_COLOR)
-            t = np.zeros((self.tile, self.tile, 3), np.uint8) if img is None else cv2.resize(img, (self.tile, self.tile), interpolation=cv2.INTER_AREA)
+            if img is None:
+                self.missing += 1
+                if self.missing == 1:
+                    print(f"WARNING: crop image not readable ({rec.path}); match images show grey tiles for missing crops", file=sys.stderr)
+                t = np.full((self.tile, self.tile, 3), 128, np.uint8)
+            else:
+                t = cv2.resize(img, (self.tile, self.tile), interpolation=cv2.INTER_AREA)
             self.cache[rec.crop_uid] = t
         return t
 

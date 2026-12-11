@@ -32,7 +32,7 @@ def main(argv=None):
     ap.add_argument("--templates")
     ap.add_argument("--split")
     ap.add_argument("--data")
-    ap.add_argument("--bins", default="configs/bins_v3.yaml", help="bins + FAR targets (v2: 0.1, 1, 2, 5, 10 %%)")
+    ap.add_argument("--bins", default=str(Path(__file__).resolve().parent / "configs" / "bins_v3.yaml"), help="bins + FAR targets (v2: 0.1, 1, 2, 5, 10 %%)")
     ap.add_argument("--out", default="results/")
     ap.add_argument("--device", default=None)
     ap.add_argument("--choose-mode", nargs="+", metavar="TEMPLATE_DIR")
@@ -69,7 +69,7 @@ def main(argv=None):
         ap.error("--split and --data are required")
     if a.choose_mode:
         split = read_json(a.split)
-        by_video = group_by_video(load_dataset(a.data, video_ids=split["validation"], verbose=False))
+        by_video = group_by_video(load_dataset(a.data, video_ids=split["validation"], verbose=False, check_files=False, sample_images=0))
         res = evaluation.select_mode(a.choose_mode, split, by_video, a.device)
         model = read_json(Path(a.choose_mode[0]) / "manifest.json")["model_name"]
         path = Path(a.out) / f"{model}__mode_selection_{split['version']}.json"

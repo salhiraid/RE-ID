@@ -23,8 +23,8 @@ OCCLUSION_OVERLAP_THRESHOLD = 0.3
 class CropRecord:
     crop_uid: str  # "<video_id>/<crop_file>", unique key joining embeddings and metadata
     video_id: str
-    tracklet_id: str  # object id for evaluation
-    identity_id: str
+    tracklet_id: str  # object id (one track of one video)
+    identity_id: str  # GT label for same/different-vehicle pairs: the track's identity_id, else its tracklet_id (see _read_video)
     label: str
     frame: int
     timestamp_s: float
@@ -36,8 +36,8 @@ class CropRecord:
     distance_m: Optional[float]  # only if position_reliable
     azimuth_deg: Optional[float]
     view_bin: Optional[str]
-    occluded: bool  # occluded_annot or overlap_by_closer_box > 0.3
-    occlusion_source: str  # "annotated" | "overlap" | "none"
+    occluded: Optional[bool]  # occluded_annot or overlap_by_closer_box > 0.3; None ("unknown") if neither field is present
+    occlusion_source: str  # "annotated" | "overlap" | "none" | "unknown"
     keypoints_visible: Optional[np.ndarray] = field(default=None, compare=False)  # None until keypoints exist
     quality: dict = field(default_factory=dict, compare=False)
 
@@ -56,6 +56,8 @@ class VideoInfo:
     effective_fps: Optional[float]
     quality_params: Optional[dict]
     folder: Path
+    tracks_without_identity: tuple = ()  # track ids with no identity_id (tracklet_id is used as the identity)
+    tracks_without_ids: tuple = ()       # track ids with neither identity_id nor tracklet_id (a default id is used)
 
 
 def _num(x):
@@ -101,12 +103,19 @@ def _read_video(root: Path, video_id: str, labels, check_files: bool):
         raise ValueError(f"{folder}/meta.json video_id={meta.get('video_id')!r} does not match folder {video_id!r}")
 
     records, n_expected = [], 0
+    no_identity, no_ids = [], []
     for tr in meta.get("tracks", []):  # kept tracks only; `rejected_crops` is never read
         if labels is not None and tr.get("label") not in labels:
             continue
         track_id = tr["track_id"]
-        tracklet_id = tr.get("tracklet_id") or f"{video_id}_{track_id}"
-        identity_id = tr.get("identity_id") or tracklet_id
+        tracklet_id = tr.get("tracklet_id")
+        if not tracklet_id:
+            no_ids.append(track_id)
+        tracklet_id = tracklet_id or f"{video_id}_{track_id}"
+        identity_id = tr.get("identity_id")
+        if not identity_id:          # GT identity = tracklet_id when the track has no identity_id (reported, never silent)
+            no_identity.append(track_id)
+            identity_id = tracklet_id
         for c in tr.get("crops", []):
             n_expected += 1
             rel = _norm_rel(c["crop_file"])
@@ -118,9 +127,15 @@ def _read_video(root: Path, video_id: str, labels, check_files: bool):
             ct = c.get("crop_transform") or {}
             reliable = bool(c.get("position_reliable"))
             pos = c.get("position_road_m")
-            occ_annot = bool(c.get("occluded_annot"))
+            annot = c.get("occluded_annot")
             overlap = c.get("overlap_by_closer_box")
-            overlap_occ = overlap is not None and float(overlap) > OCCLUSION_OVERLAP_THRESHOLD
+            if annot is None and overlap is None:    # no occlusion information at all: "unknown", never "visible"
+                occluded, occ_source = None, "unknown"
+            else:
+                occ_annot = bool(annot)
+                overlap_occ = overlap is not None and float(overlap) > OCCLUSION_OVERLAP_THRESHOLD
+                occluded = occ_annot or overlap_occ
+                occ_source = "annotated" if occ_annot else ("overlap" if overlap_occ else "none")
             bw = c.get("bbox_wh") or [float("nan")] * 2
             records.append(CropRecord(
                 crop_uid=f"{video_id}/{rel}",
@@ -138,8 +153,8 @@ def _read_video(root: Path, video_id: str, labels, check_files: bool):
                 distance_m=_num(c.get("distance_m")) if reliable else None,
                 azimuth_deg=_num(c.get("view_azimuth_deg")),
                 view_bin=c.get("view_bin"),
-                occluded=occ_annot or overlap_occ,
-                occlusion_source="annotated" if occ_annot else ("overlap" if overlap_occ else "none"),
+                occluded=occluded,
+                occlusion_source=occ_source,
                 keypoints_visible=parse_keypoints(c),
                 quality=dict(c.get("quality") or {}),
             ))
@@ -150,7 +165,8 @@ def _read_video(root: Path, video_id: str, labels, check_files: bool):
         video_id=video_id, site=meta.get("site"), country=meta.get("country"), orient=meta.get("orient"),
         pov=meta.get("pov"), time=meta.get("time"), calibration_available=bool(cal.get("available")),
         n_crops_meta=int(meta.get("n_crops", n_expected)), n_tracks_meta=int(meta.get("n_tracks", len(meta.get("tracks", [])))),
-        effective_fps=_num(cp.get("effective_fps")), quality_params=meta.get("quality_params"), folder=folder)
+        effective_fps=_num(cp.get("effective_fps")), quality_params=meta.get("quality_params"), folder=folder,
+        tracks_without_identity=tuple(no_identity), tracks_without_ids=tuple(no_ids))
     if labels is None and info.n_crops_meta != len(records):
         raise ValueError(f"{video_id}: meta.json n_crops={info.n_crops_meta} but tracks list {len(records)} kept crops")
     return records, info
@@ -181,8 +197,15 @@ def load_dataset_with_info(root, video_ids: Optional[Iterable[str]] = None, labe
             img = cv2.imread(str(r.path), cv2.IMREAD_COLOR)
             if img is None or img.shape != (CROP_SIZE, CROP_SIZE, 3):
                 raise ValueError(f"{r.path}: expected {CROP_SIZE}x{CROP_SIZE}x3, got {None if img is None else img.shape}")
+    for vid, info in infos.items():   # reported even when not verbose: a track with no identity silently changes the GT labels
+        if info.tracks_without_ids:
+            print(f"WARNING: {vid}: tracks {list(info.tracks_without_ids)} have neither identity_id nor tracklet_id; "
+                  f"'{vid}_<track_id>' is used as their identity", file=sys.stderr)
     if verbose:
         _print_summary(records, infos)
+        n_no_id = sum(len(i.tracks_without_identity) for i in infos.values())
+        if n_no_id:
+            print(f"NOTE: {n_no_id} track(s) have no identity_id: their tracklet_id is used as the GT identity", file=sys.stderr)
     return records, infos
 
 

@@ -12,14 +12,34 @@ import pandas as pd
 from reid_data import group_by_video, load_dataset_with_info
 from . import metrics as M
 from .accumulate import VideoMeta, accumulate_video, assign_folds, fine_histograms, fine_histograms_subset
-from .aggregate import AXES, Aggregation, HEATMAPS, load_summaries
+from .aggregate import AXES, Aggregation, HEATMAPS, exact_metrics, load_summaries
 from .bins import N_FINE, Bins
 from .common import read_json, sha256_file, write_json_atomic
 from .failures import collect, contact_sheets
 from .matches import object_sheets
 from .site_matches import site_visuals
-from .split import check_fingerprints
+from .split import calibration_warnings, check_fingerprints, split_problems
 from .templates import SETS, check_alignment, load_video_npz, video_file
+
+
+def load_records(data_root, ids, verbose=True):
+    """Dataset records of the given videos for the evaluation. Only meta.json is read: no crop JPEG is opened and no crop size is checked
+    (the metrics need the template embeddings, not the pixels). Returns (records, infos)."""
+    return load_dataset_with_info(data_root, ids, verbose=verbose, check_files=False, sample_images=0)
+
+
+def require_nonempty(split, sets=("validation", "test")):
+    """Checked before anything else: a set of the split with no videos is reported as such, not as a template/split mismatch."""
+    empty = [s for s in sets if not split.get(s)]
+    if empty:
+        raise ValueError(f"split {split.get('version')} has no videos in: {', '.join(empty)}")
+
+
+def require_usable(split, records, sets=("validation", "test")):
+    """Fail loudly (ValueError, message names the problem) when a set of the split has no videos or no positive / negative pairs."""
+    problems = split_problems(split, records, sets)
+    if problems:
+        raise ValueError(f"split {split.get('version')} cannot be evaluated: " + "; ".join(problems))
 
 
 def load_video(tdir, set_name, vid, records):
@@ -67,6 +87,11 @@ def select_mode(template_dirs, split, by_video, device=None):
         res[manifest["preproc_mode"]] = float(M.auc(fine[0], fine[1]))
     best = max(res, key=res.get)
     return {"validation_pooled_auc": res, "chosen": best, "split_version": split.get("version"), "chosen_on": "validation only"}
+
+
+def _print_calibration(split, infos):
+    for w in calibration_warnings(split, infos):
+        print(f"WARNING: {w}", file=sys.stderr)
 
 
 def _strings(a):
@@ -132,11 +157,14 @@ def run(template_dir, split_path, data_root, bins_path, out_base, device=None, v
     tdir = Path(template_dir)
     manifest = read_json(tdir / "manifest.json")
     split = read_json(split_path)
+    require_nonempty(split, ("validation", "test"))
     if manifest["split_sha256"] != sha256_file(split_path):
         raise ValueError(f"templates were extracted with a different split file than {split_path}")
     bins = Bins.load(bins_path)
     ids = sorted(set(split["validation"]) | set(split["test"]))
-    records, infos = load_dataset_with_info(data_root, ids, verbose=verbose)
+    records, infos = load_records(data_root, ids, verbose=verbose)
+    require_usable(split, records)
+    _print_calibration(split, infos)
     by_video = group_by_video(records)
     check_fingerprints(split, by_video, SETS)
 
@@ -227,7 +255,9 @@ def write_results(out, bins: Bins, thresholds, val_paths, test_paths, data_root=
                            {"short_title": "", **(extra or {})})
     if val_s:
         vh = Aggregation(val_s, bins, thresholds).table(()).iloc[0]
-        summary["validation"] = {"pooled_auc": float(vh["pooled_auc"]), "pooled_eer": float(vh["pooled_eer"]),
+        vex = exact_metrics(val_s)
+        summary["validation"] = {"pooled_auc": vex["auc"], "pooled_eer": vex["eer"],
+                                 **{f"pooled_fp_at_{n}": int(sum(x.fp_counts()[q] for x in val_s)) for q, n in enumerate(names)},
                                  **{f"pooled_{b}_at_{n}": float(vh[f"pooled_{b}_at_{n}"]) for n in names for b in ("tar", "far", "acc", "bacc", "prec")}}
         write_json_atomic(out / "summary.json", summary)
     if kind == "full":
@@ -290,7 +320,7 @@ def write_results(out, bins: Bins, thresholds, val_paths, test_paths, data_root=
 
 # ----------------------------------------------------------------------------- per-video / per-site thresholds
 THR_PROTOCOLS = {
-    "global-oracle": ("ORACLE GLOBAL threshold (the same for every video): set on the negative pairs of ALL test videos pooled, including the "
+    "global-oracle": ("Oracle, optimistic: GLOBAL threshold (the same for every video): set on the negative pairs of ALL test videos pooled, including the "
                       "evaluated ones, then used unchanged on every video (matching within each video). The static counterpart of the per-video / "
                       "per-site thresholds; OPTIMISTIC because it is tuned on the data it is measured on. The honest global threshold (set on the "
                       "validation videos) is the `global` evaluation."),
@@ -299,9 +329,9 @@ THR_PROTOCOLS = {
               "Videos with fewer than 4 objects cannot be split and are skipped."),
     "site": ("HELD-OUT per-site thresholds (leave-one-video-out): each test video is evaluated with the threshold set on the negative "
              "pairs of the OTHER test videos of its site. A site with a single test video cannot be evaluated and is skipped."),
-    "video-oracle": ("ORACLE per-video thresholds: each video's threshold is set on that video's own negative pairs, so FAR is forced "
+    "video-oracle": ("Oracle, optimistic: per-video thresholds: each video's threshold is set on that video's own negative pairs, so FAR is forced "
                      "to the target and the numbers are OPTIMISTIC (tuned on the data they are measured on). Reference only."),
-    "site-oracle": ("ORACLE per-site thresholds: each site's threshold is set on all negative pairs of the site's test videos, "
+    "site-oracle": ("Oracle, optimistic: per-site thresholds: each site's threshold is set on all negative pairs of the site's test videos, "
                     "including the evaluated video. OPTIMISTIC (tuned on the data it is measured on). Reference only."),
 }
 
@@ -353,11 +383,14 @@ def run_threshold_modes(template_dir, split_path, data_root, bins_path, out_base
     tdir = Path(template_dir)
     manifest = read_json(tdir / "manifest.json")
     split = read_json(split_path)
+    require_nonempty(split, ("test",))
     if manifest["split_sha256"] != sha256_file(split_path):
         raise ValueError(f"templates were extracted with a different split file than {split_path}")
     bins = Bins.load(bins_path)
     test_ids = list(split["test"])
-    records, infos = load_dataset_with_info(data_root, sorted(test_ids), verbose=verbose)
+    records, infos = load_records(data_root, sorted(test_ids), verbose=verbose)
+    require_usable(split, records, sets=("test",))
+    _print_calibration(split, infos)
     by_video = group_by_video(records)
     check_fingerprints(split, by_video, ("test",))
     site_of = {v: (infos[v].site or "unknown") for v in test_ids}
@@ -420,7 +453,7 @@ def run_threshold_modes(template_dir, split_path, data_root, bins_path, out_base
         pd.DataFrame(rows).to_csv(out / "thresholds_per_unit.csv", index=False)
         med = {nm: float(np.median([r[f"thr_{nm}"] for r in used])) for nm in bins.op_names}
         n_skip = len(rows) - len(used)
-        thresholds = {"source": f"test videos (held out)" if "oracle" not in mode else "test videos (ORACLE)", "mode": mode,
+        thresholds = {"source": f"test videos (held out)" if "oracle" not in mode else "test videos (oracle, optimistic)", "mode": mode,
                       "protocol": THR_PROTOCOLS[mode], "far_targets": bins.far_targets, "fixed_thresholds": bins.fixed_thresholds,
                       "names": bins.op_names, "thresholds": [med[nm] for nm in bins.op_names],
                       "thresholds_note": "median over units; every unit has its own thresholds (thresholds_per_unit.csv)",
@@ -459,7 +492,7 @@ def run_threshold_modes(template_dir, split_path, data_root, bins_path, out_base
         write_results(out, bins, thresholds, [], test_paths, data_root, kind=kind, per_subset=per_subset, verbose=verbose,
                       check_thresholds=False, extra=extra,
                       title=f"Verification report, {'global threshold on all test videos' if mode == 'global-oracle' else 'threshold per ' + ('video' if 'video' in mode else 'site')}"
-                            f"{' (ORACLE, optimistic)' if 'oracle' in mode else ' (held out)'}: {model}")
+                            f"{' (oracle, optimistic)' if 'oracle' in mode else ' (held out)'}: {model}")
         out_dirs[mode] = out
     _refresh_variant_comparison(Path(out_base) / f"{manifest['model_name']}__{manifest['preproc_mode']}", split["version"])
     return out_dirs
@@ -473,7 +506,7 @@ GALLERY_PROTOCOLS = {
                      "that no vehicle reappears in two videos of a site (if one does, FAR is overstated). The site's objects are split in two folds; "
                      "each fold is evaluated with the threshold set on the negative pairs of the OTHER fold (pairs across folds are not evaluated). "
                      "Sites with fewer than 4 objects are skipped. The units of this evaluation are SITES."),
-    "site-gallery-oracle": ("SITE MATCHING (gallery = the whole site, cross-video pairs assumed negative) with an ORACLE threshold per site, set on "
+    "site-gallery-oracle": ("Oracle, optimistic: SITE MATCHING (gallery = the whole site, cross-video pairs assumed negative) with an oracle threshold per site, set on "
                             "all negative pairs of the site including the evaluated ones: FAR is forced to the target and the numbers are OPTIMISTIC. "
                             "Reference only. The units of this evaluation are SITES."),
 }
@@ -494,11 +527,13 @@ def run_site_gallery(template_dir, split_path, data_root, bins_path, out_base, m
     tdir = Path(template_dir)
     manifest = read_json(tdir / "manifest.json")
     split = read_json(split_path)
+    require_nonempty(split, ("test",))
     if manifest["split_sha256"] != sha256_file(split_path):
         raise ValueError(f"templates were extracted with a different split file than {split_path}")
     bins = Bins.load(bins_path)
     test_ids = list(split["test"])
-    records, infos = load_dataset_with_info(data_root, sorted(test_ids), verbose=verbose)
+    records, infos = load_records(data_root, sorted(test_ids), verbose=verbose)
+    require_usable(split, records, sets=("test",))
     by_video = group_by_video(records)
     check_fingerprints(split, by_video, ("test",))
     sites = {}
@@ -560,7 +595,7 @@ def run_site_gallery(template_dir, split_path, data_root, bins_path, out_base, m
         out.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(rows).to_csv(out / "thresholds_per_unit.csv", index=False)
         med = {nm: float(np.median([r[f"thr_{nm}"] for r in used])) for nm in bins.op_names}
-        thresholds = {"source": "test sites (held out)" if mode == "site-gallery" else "test sites (ORACLE)", "mode": mode,
+        thresholds = {"source": "test sites (held out)" if mode == "site-gallery" else "test sites (oracle, optimistic)", "mode": mode,
                       "protocol": GALLERY_PROTOCOLS[mode], "far_targets": bins.far_targets, "fixed_thresholds": bins.fixed_thresholds,
                       "names": bins.op_names, "thresholds": [med[nm] for nm in bins.op_names],
                       "thresholds_note": "median over sites; every site has its own thresholds (thresholds_per_unit.csv)",
@@ -590,7 +625,7 @@ def run_site_gallery(template_dir, split_path, data_root, bins_path, out_base, m
         model = f"{manifest['model_name']} / {manifest['preproc_mode']}"
         write_results(out, bins, thresholds, [], test_paths, data_root, kind="plain", per_subset=per_subset, verbose=verbose,
                       check_thresholds=False, extra=extra, subsets=("site",),
-                      title=f"Site matching (gallery = whole site), threshold per site {'(ORACLE, optimistic)' if 'oracle' in mode else '(held out)'}: {model}")
+                      title=f"Site matching (gallery = whole site), threshold per site {'(oracle, optimistic)' if 'oracle' in mode else '(held out)'}: {model}")
         out_dirs[mode] = out
     _refresh_variant_comparison(Path(out_base) / f"{manifest['model_name']}__{manifest['preproc_mode']}", split["version"])
     return out_dirs
