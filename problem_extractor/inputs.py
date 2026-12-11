@@ -1,18 +1,17 @@
-"""Config loading, video CSV, and file discovery for the tracker/eval outputs."""
+"""Config loading, optional ID filter CSV, and file discovery for the tracker/eval outputs and the videos."""
 from __future__ import annotations
 
 import csv
-import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 import yaml
 
 EVAL_KINDS = ("list_associations", "significant_switchs", "swaps", "track")
-REQUIRED_KEYS = ["csv", "eval_all", "out_dir"]
-DEFAULTS = {"window_frames": 30, "crop_size": 224, "min_box_px": 32, "video_ids": None, "overwrite": False,
-            "frame_base": 0, "algo_root": None, "tracking_dir": None}
+VIDEO_EXTS = ("mp4", "avi", "mov")
+REQUIRED_KEYS = ["eval_all", "out_dir"]
+DEFAULTS = {"csv": None, "videos_dir": None, "window_frames": 30, "crop_size": 224, "min_box_px": 32,
+            "video_ids": None, "overwrite": False, "frame_base": 0, "algo_root": None, "tracking_dir": None}
 
 
 def load_config(path: Path, dry_run: bool = False) -> dict:
@@ -48,41 +47,23 @@ def eval_folder(eval_all: Path) -> Path:
     return sub if sub.is_dir() else eval_all
 
 
-@dataclass(frozen=True)
-class VideoEntry:
-    video_id: str
-    video_file: Path
-
-
-def read_video_csv(csv_path: Path) -> List[VideoEntry]:
-    """CSV with columns `id` and `Video_file`. Relative Video_file paths are relative to the CSV's folder."""
-    base = csv_path.parent
-    out: List[VideoEntry] = []
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+def read_csv_ids(csv_path: Path) -> List[str]:
+    """Sorted unique values of the `id` column. The file may start with a UTF-8 BOM. Other columns are ignored."""
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
-        if not reader.fieldnames or not {"id", "Video_file"} <= set(reader.fieldnames):
-            raise SystemExit(f"{csv_path}: columns 'id' and 'Video_file' are required, got {reader.fieldnames}")
-        for row in reader:
-            vid = (row["id"] or "").strip()
-            vf = (row["Video_file"] or "").strip()
-            if not vid:
-                continue
-            p = Path(vf)
-            out.append(VideoEntry(vid, p if p.is_absolute() else (base / p)))
-    return out
+        if not reader.fieldnames or "id" not in reader.fieldnames:
+            raise SystemExit(f"{csv_path}: column 'id' is required, got {reader.fieldnames}")
+        ids = {(row["id"] or "").strip() for row in reader}
+    return sorted(i for i in ids if i)
 
 
 def tracking_index(root: Path) -> Dict[str, List[Path]]:
-    """Map video id -> tracking txt files under <root>/<folder>/. The id is the longest numeric token of the stem."""
+    """Map video id -> tracking txt files under <root>/<folder>/. The video id is the file stem."""
     index: Dict[str, List[Path]] = {}
     if not root.is_dir():
         return index
     for p in sorted(root.glob("*/*.txt")):
-        toks = re.findall(r"\d+", p.stem)
-        if not toks:
-            continue
-        vid = max(toks, key=len)
-        index.setdefault(vid, []).append(p)
+        index.setdefault(p.stem, []).append(p)
     return index
 
 
@@ -109,3 +90,47 @@ def find_eval_files(edir: Path, video_id: str) -> Dict[str, Optional[Path]]:
         elif plain.is_file():
             res[kind] = plain
     return res
+
+
+def eval_ids(edir: Path) -> Set[str]:
+    """Video ids that have at least one eval file in the folder (the `_vehicle` suffix is removed)."""
+    ids: Set[str] = set()
+    if not edir.is_dir():
+        return ids
+    for p in edir.iterdir():
+        if not p.is_file():
+            continue
+        for kind in EVAL_KINDS:
+            suffix = f".{kind}.txt"
+            if p.name.endswith(suffix):
+                stem = p.name[: -len(suffix)]
+                ids.add(stem[: -len("_vehicle")] if stem.endswith("_vehicle") else stem)
+    return ids
+
+
+def video_index(root: Path) -> Dict[str, Dict[str, List[Path]]]:
+    """Video id -> files, in two levels: {"top": {...}, "sub": {...}}. Files are <root>/<id>.<ext> and <root>/<dir>/<id>.<ext>,
+    ext matched case-insensitively among VIDEO_EXTS."""
+    top: Dict[str, List[Path]] = {}
+    sub: Dict[str, List[Path]] = {}
+    if not root.is_dir():
+        return {"top": top, "sub": sub}
+    for p in sorted(root.iterdir()):
+        if p.is_file() and p.suffix.lower().lstrip(".") in VIDEO_EXTS:
+            top.setdefault(p.stem, []).append(p)
+        elif p.is_dir():
+            for q in sorted(p.iterdir()):
+                if q.is_file() and q.suffix.lower().lstrip(".") in VIDEO_EXTS:
+                    sub.setdefault(q.stem, []).append(q)
+    return {"top": top, "sub": sub}
+
+
+def find_video(index: Dict[str, Dict[str, List[Path]]], video_id: str) -> Optional[Path]:
+    """Top-level file wins; else the one file in a subfolder; None if absent. Several candidates in one level is an error."""
+    for level in ("top", "sub"):
+        cands = index[level].get(video_id, [])
+        if len(cands) > 1:
+            raise ValueError(f"video {video_id}: several video files {[str(c) for c in cands]}")
+        if cands:
+            return cands[0]
+    return None

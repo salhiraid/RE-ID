@@ -1,8 +1,10 @@
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from problem_extractor.inputs import find_eval_files, find_tracking_file, read_video_csv, tracking_index
+from problem_extractor.inputs import (eval_ids, find_eval_files, find_tracking_file, find_video, read_csv_ids,
+                                      tracking_index, video_index)
 from problem_extractor.parsers import (parse_associations, parse_switches, parse_swaps, parse_track_summary,
                                        parse_tracking)
 from problem_extractor.problems import gt_of_switch
@@ -110,18 +112,29 @@ class TrackingTest(unittest.TestCase):
 
 
 class FileDiscoveryTest(unittest.TestCase):
-    def test_longest_numeric_token_and_ambiguity(self):
+    def test_video_id_is_the_file_stem_and_ambiguity_raises(self):
         with tempfile.TemporaryDirectory() as td:
             algo = Path(td)
             (algo / "tracking_all" / "a").mkdir(parents=True)
             (algo / "tracking_all" / "a" / "run_7_20240101.txt").write_text("")
+            (algo / "tracking_all" / "a" / "20240102.txt").write_text("")
             idx = tracking_index(algo / "tracking_all")
-            self.assertIn("20240101", idx)
-            self.assertIsNotNone(find_tracking_file(idx, "20240101"))
+            self.assertEqual(sorted(idx), ["20240102", "run_7_20240101"])
+            self.assertIsNotNone(find_tracking_file(idx, "run_7_20240101"))
+            self.assertIsNone(find_tracking_file(idx, "20240101"))  # no numeric-token matching any more
             (algo / "tracking_all" / "b").mkdir(parents=True)
-            (algo / "tracking_all" / "b" / "20240101.txt").write_text("")
+            (algo / "tracking_all" / "b" / "20240102.txt").write_text("")
             with self.assertRaises(ValueError):
-                find_tracking_file(tracking_index(algo / "tracking_all"), "20240101")
+                find_tracking_file(tracking_index(algo / "tracking_all"), "20240102")
+
+    def test_eval_ids_from_file_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            e = Path(td)
+            (e / "5_vehicle.swaps.txt").write_text("")
+            (e / "6.track.txt").write_text("")
+            (e / "notes.txt").write_text("")
+            self.assertEqual(eval_ids(e), {"5", "6"})
+            self.assertEqual(eval_ids(e / "missing"), set())
 
     def test_eval_names_vehicle_suffix(self):
         with tempfile.TemporaryDirectory() as td:
@@ -133,13 +146,59 @@ class FileDiscoveryTest(unittest.TestCase):
             self.assertEqual(f["track"].name, "5.track.txt")
             self.assertIsNone(f["list_associations"])
 
-    def test_csv_relative_paths(self):
+    def test_video_lookup_by_id_case_insensitive_ext_and_one_subfolder(self):
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "v.csv"
-            p.write_text("id,Video_file\n7,videos/7.mp4\n", encoding="utf-8")
-            rows = read_video_csv(p)
-            self.assertEqual(rows[0].video_id, "7")
-            self.assertEqual(rows[0].video_file, Path(td) / "videos" / "7.mp4")
+            root = Path(td)
+            (root / "sub").mkdir()
+            (root / "sub" / "5.MP4").write_text("")
+            (root / "6.Mov").write_text("")
+            (root / "7.txt").write_text("")
+            (root / "sub" / "deeper").mkdir()
+            (root / "sub" / "deeper" / "8.mp4").write_text("")   # two levels down: not searched
+            idx = video_index(root)
+            self.assertEqual(find_video(idx, "5"), root / "sub" / "5.MP4")
+            self.assertEqual(find_video(idx, "6"), root / "6.Mov")
+            self.assertIsNone(find_video(idx, "7"))
+            self.assertIsNone(find_video(idx, "8"))
+            self.assertIsNone(find_video(video_index(root / "missing"), "5"))
+
+    def test_video_top_level_wins_and_duplicates_in_one_level_raise(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sub").mkdir()
+            (root / "sub" / "5.mp4").write_text("")
+            (root / "5.avi").write_text("")
+            self.assertEqual(find_video(video_index(root), "5"), root / "5.avi")
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            (root / "a" / "9.mp4").write_text("")
+            (root / "b" / "9.mp4").write_text("")
+            with self.assertRaises(ValueError):
+                find_video(video_index(root), "9")
+
+
+class CsvIdsTest(unittest.TestCase):
+    def _csv(self, text: str) -> Path:
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, True)
+        p = Path(td) / "v.csv"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_bom_is_stripped_and_other_columns_ignored(self):
+        p = self._csv("\ufeffid,Video_file,Anno_file,Time,Country,Site,Orient,Calibration,Pov\n"
+                      "101,x.mp4,a.xml,10:00,SE,A,N,c1,p1\n"
+                      "102,,,,,,,,\n"
+                      "101,dup.mp4,,,,,,,\n"
+                      ",empty.mp4,,,,,,,\n")
+        self.assertEqual(read_csv_ids(p), ["101", "102"])
+
+    def test_csv_without_video_file_column_is_accepted(self):
+        self.assertEqual(read_csv_ids(self._csv("id,Country\n7,SE\n")), ["7"])
+
+    def test_csv_without_id_column_is_an_error_listing_the_columns(self):
+        with self.assertRaisesRegex(SystemExit, "column 'id' is required.*Country"):
+            read_csv_ids(self._csv("\ufeffVideo,Country\nx,SE\n"))
 
 
 if __name__ == "__main__":

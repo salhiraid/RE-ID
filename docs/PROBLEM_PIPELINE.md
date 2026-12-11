@@ -1,24 +1,33 @@
 # Problem extractor — spec and formats
 
-**Status:** v0.2, implemented in `problem_extractor/`. Open points are in section 7.
+**Status:** v0.3, implemented in `problem_extractor/`. Open points are in section 7.
 **Code:** `problem_extractor/` (`python -m problem_extractor --config configs/problem_extractor.yaml [--dry_run]`).
 **Tests:** `.venv/bin/python -m unittest discover -s problem_extractor/tests -t .`
 
 ## 1. Inputs (all paths in the YAML config)
 
+**Video ids.** The set of videos is the set of tracking prediction files: the id of `<tracking folder>/<folder>/<video_id>.txt` is the file stem. No CSV is needed.
+
 | key | meaning |
 |---|---|
-| `csv` | CSV with columns `id` (video id) and `Video_file` (mp4 path; relative paths are resolved from the CSV folder) |
+| `csv` | optional, null by default. A CSV with an `id` column (UTF-8, a BOM is accepted; other columns are ignored). It is only a filter on the ids: used when `video_ids` is null. If it has no `id` column the run stops with the columns it found |
 | `eval_all` | folder with the per-video eval files of this run. If `<eval_all>/all/` exists it is used, else `eval_all` itself. Required |
 | `tracking_dir` | optional. Tracking folder used directly: `<tracking_dir>/<folder>/<video_id>.txt`. If set (not null), it wins over `algo_root` |
 | `algo_root` | used when `tracking_dir` is not set: tracking files are read from `<algo_root>/tracking_all/<folder>/<video_id>.txt`. One of `tracking_dir` / `algo_root` is required |
+| `videos_dir` | folder with the video files, found by id: `<videos_dir>/<video_id>.<ext>`, ext matched case-insensitively among `mp4`, `avi`, `mov`; if not at the top level, one subfolder down. null = no crops are written. A video that is not found is listed in `videos_missing` (the run goes on) |
 | `frame_base` | 0 (default, in the config) or 1. With 1, every eval frame and every tracking frame is shifted by -1 before lookup. Open point, see section 7 |
 | `out_dir` | output root; must not be inside a git repository |
 | `window_frames` | half-width W of the crop window around an event (default 30) |
 | `crop_size` | 224 (the kit loader checks 224x224) |
 | `min_box_px` | 32; crops with width or height below this are skipped (reason `too_small`) |
-| `video_ids` | optional list; null = all CSV rows |
+| `video_ids` | optional explicit list of ids (a filter). When set, `csv` is not used for selection. null = every predicted id (or every predicted id in `csv`) |
 | `overwrite` | false: refuse to overwrite an existing `problem_set/videos/<id>/meta.json` |
+
+**Selection rules.**
+- Processed ids = predicted ids (after the `video_ids` / `csv` filter).
+- An id with predictions and no eval file at all: `problems.json` is written with zero problems, and the run logs it (`ids_without_eval`). Eval files missing for some kinds are logged per kind, as before.
+- An id with eval files but no predictions: skipped and logged (`ids_skipped_no_predictions`).
+- An id listed in `video_ids` with no predictions: logged as a warning.
 
 **Tracking file.** `<tracking folder>/<folder>/<video_id>.txt`, whitespace separated, one prediction per line:
 
@@ -30,7 +39,7 @@ frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx s
 - Everything after column 7 is ignored, whatever it contains and however many tokens it has (for example `[31`, `x:`, `visibility`).
 - A line with fewer than 8 columns, or a non-numeric score, is a bad line (counted, skipped).
 - `x, y` is assumed to be the **top-left corner** (MOT convention). Not confirmed on real data (section 4).
-- Lines starting with `#` are comments. The video id is the longest numeric token of the file stem. Two files for one id is an error for that video.
+- Lines starting with `#` are comments. The video id is the file stem (`<video_id>.txt`). Two files for one id is an error for that video.
 
 **Eval files.** `<eval folder>/<video_id>.<kind>.txt` or `<eval folder>/<video_id>_vehicle.<kind>.txt` (the `_vehicle` form wins if both exist). Kinds:
 
@@ -74,13 +83,15 @@ Output: `<out_dir>/problems/<video_id>/problems.json`, a JSON list of records:
 
 Summaries:
 - `<out_dir>/problems/problem_summary.csv`: `video_id, problem_id, type, frame, hypo_ids, gt_ids` (one row per problem; id lists joined with `;`).
-- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts.
+- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts. Id lists: `ids_with_predictions`, `ids_with_eval`, `ids_processed`, `ids_skipped_no_predictions`, `ids_without_eval`; `videos_missing` (ids whose video was not found under `videos_dir`); per video `crops_skipped` when no crops were written (`videos_dir not set` or `video not found`).
 
 ## 3. Problem crop dataset
 
 Output: `<out_dir>/problem_set/videos/<video_id>/meta.json` and `crops/<problem_id>/<hypo_id>/<frame>.jpg`. Readable by `reid_eval_kit/reid_data` (`load_dataset(<out_dir>/problem_set)`).
 
 **Which problems get crops:** swap and switch only. Each event gives frames `[K-W, K+W]` for every involved hypo id, where W = `window_frames`, using the predicted box from the tracking file. Frames before 0 are skipped.
+
+**Video lookup.** The frames come from `videos_dir`, found by video id (section 1). If `videos_dir` is null, no crops are written and a message is logged (problems.json is still written). If the video of an id is not found, that id gets problems.json and no crops, and it is listed in `videos_missing`; the run does not fail.
 
 **Copies per problem.** Each problem keeps its own copy of every crop. A box requested by two problems (for example a swap and a switch at the same frame) is written twice, to `crops/<problem_id_1>/<hypo>/<frame>.jpg` and `crops/<problem_id_2>/<hypo>/<frame>.jpg`. Each copy is its own track in `meta.json`:
 - `track_id` = `tracklet_id` = `<problem_id>_<hypo_id>`;
@@ -124,14 +135,15 @@ The kit loader reads the track-level `identity_id`; a null identity falls back t
 9. Dict-literal swap format: values are lists of `(frame, hypo)` pairs. Other shapes are a parse error for that video.
 10. `miss_*` and `precision` problems are one record per GT id (miss) or per hypo id (precision).
 11. Track summary count regex `Number of missed GT ids (due to Switch/Swap)\s*:(\d+)` is used exactly as written, so `: 1` with a space does not match (only `:1` with no space). It is cross-checked only.
+12. **Video id = tracking prediction file stem** (`<video_id>.txt`), and the video file is `<videos_dir>/<video_id>.<ext>` (ext mp4, avi or mov, any case; or one subfolder down). Not confirmed on real data: the ids of the predictions must match the video file names.
 
 ## 5. Tests
 
 `problem_extractor/tests/`:
-- parsers: associations, switches, swaps in all three forms, track summary, prediction lines (exact line shape, variable extra tokens, category as text, bad lines, frame base), file discovery, CSV paths;
+- parsers: associations, switches, swaps in all three forms, track summary, prediction lines (exact line shape, variable extra tokens, category as text, bad lines, frame base), file discovery (id = file stem, eval ids from file names, video lookup by id with upper-case extension and one subfolder), CSV (BOM accepted, no `Video_file` needed, no `id` is an error);
 - problems: swap at frame 10, switch GT rule, counts, first/last boxes, frame base, identity label rules (single, several, none);
 - crops on a synthetic mp4: counts, one copy per problem (files and tracks), rejections, labels and `label_source_counts`, roles, pixel check of the event frame, several-GT switch (ambiguous), no-GT swap (unknown), no crops for miss/precision, load with the kit loader;
-- pipeline: dry run, missing files, `tracking_dir` wins over `algo_root`, `eval_all` pointing at `all/`, config checks, refusal inside the repo, overwrite guard, CLI.
+- pipeline: dry run, missing files, `tracking_dir` wins over `algo_root`, `eval_all` pointing at `all/`, ids from predictions only (csv as filter, eval-only ids skipped), prediction without eval gives an empty problems.json, video found by id in a subfolder, missing video listed and run continues, `videos_dir` null gives no crops, config checks (csv optional), refusal inside the repo, overwrite guard, CLI.
 
 ## 6. Not done
 

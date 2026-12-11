@@ -199,28 +199,95 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(s["n_problems"], 11)
         self.assertEqual(s["videos"][H.VID]["missing_eval_files"], [])
 
-    def test_missing_files_tolerated_and_logged(self):
-        # second csv row: no tracking file, no eval files, no video
-        csv_path = self.paths["csv"]
-        csv_path.write_text(csv_path.read_text() + "202,videos/202.mp4\n", encoding="utf-8")
+    def _add_prediction_only_id(self, vid: str) -> None:
+        """A tracking file for vid (second folder), with no eval files and no video."""
+        tdir = self.paths["algo_root"] / "tracking_all" / "exp2"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / f"{vid}.txt").write_text(H.prediction_line(0, 7, H.BOXES[7]) + "\n", encoding="utf-8")
+
+    def test_ids_come_from_predictions_csv_is_a_filter_and_eval_only_ids_are_skipped(self):
+        # csv (with BOM, no Video_file column) lists 101 (predicted), 202 (nowhere), 303 (eval files only)
+        self.paths["csv"].write_text("\ufeffid,Country\n101,SE\n202,SE\n303,SE\n", encoding="utf-8")
+        edir = self.paths["algo_root"] / "eval_all" / "all"
+        (edir / "303.track.txt").write_text(H.TRACK, encoding="utf-8")
         out = self.tmp / "out"
         cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual(s["ids_with_predictions"], [H.VID])
+        self.assertEqual(s["ids_with_eval"], [H.VID, "303"])
+        self.assertEqual(s["ids_processed"], [H.VID])
+        self.assertEqual(s["ids_skipped_no_predictions"], ["303"])
+        self.assertEqual(s["ids_without_eval"], [])
+        self.assertEqual(sorted(s["videos"]), [H.VID])
+        self.assertFalse((out / "problems" / "303").exists())
+        self.assertFalse((out / "problems" / "202").exists())
+
+    def test_without_csv_every_predicted_id_is_processed(self):
+        self._add_prediction_only_id("202")
+        out = self.tmp / "out"
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, csv=None)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual(s["ids_processed"], sorted([H.VID, "202"]))
+
+    def test_prediction_without_eval_gives_empty_problems_json(self):
+        self._add_prediction_only_id("202")
+        out = self.tmp / "out"
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, csv=None)
         s = run(load_config(cfg), cfg)
+        self.assertEqual(s["ids_without_eval"], ["202"])
         empty = s["videos"]["202"]
         self.assertEqual(empty["n_problems"], 0)
-        self.assertEqual(sorted(empty["missing_eval_files"]), ["list_associations", "significant_switchs", "swaps", "track", "tracking"])
-        self.assertTrue(empty["errors"])  # video file missing: no crops, error recorded
+        self.assertEqual(sorted(empty["missing_eval_files"]), ["list_associations", "significant_switchs", "swaps", "track"])
         self.assertEqual(json.loads((out / "problems" / "202" / "problems.json").read_text()), [])
-        self.assertTrue((out / "problem_set" / "videos" / H.VID / "meta.json").is_file())
+        self.assertEqual(s["videos_missing"], ["202"])          # no video 202 under videos_dir: listed, no crash
         self.assertFalse((out / "problem_set" / "videos" / "202").exists())
+        self.assertTrue((out / "problem_set" / "videos" / H.VID / "meta.json").is_file())
+
+    def test_video_found_by_id_with_upper_case_extension_in_a_subfolder(self):
+        vids = self.tmp / "vids"
+        (vids / "sub").mkdir(parents=True)
+        shutil.copy(self.paths["video"], vids / "sub" / f"{H.VID}.MP4")
+        out = self.tmp / "out"
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, videos_dir=str(vids))
+        s = run(load_config(cfg), cfg)
+        self.assertEqual(s["videos_missing"], [])
+        self.assertEqual(s["videos"][H.VID]["n_crops"], 45)
+        meta = json.loads((out / "problem_set" / "videos" / H.VID / "meta.json").read_text())
+        self.assertEqual(Path(meta["source"]["video_file"]).resolve(), (vids / "sub" / f"{H.VID}.MP4").resolve())
+
+    def test_missing_video_is_listed_and_run_does_not_fail(self):
+        empty = self.tmp / "empty_videos"
+        empty.mkdir()
+        out = self.tmp / "out"
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, videos_dir=str(empty))
+        s = run(load_config(cfg), cfg)
+        self.assertEqual(s["videos_missing"], [H.VID])
+        self.assertEqual(s["videos"][H.VID]["crops_skipped"], "video not found")
+        self.assertEqual(s["n_problems"], 11)
+        self.assertTrue((out / "problems" / H.VID / "problems.json").is_file())
+        self.assertFalse((out / "problem_set").exists())
+
+    def test_videos_dir_null_writes_problems_but_no_crops(self):
+        out = self.tmp / "out"
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, videos_dir=None)
+        s = run(load_config(cfg), cfg)
+        self.assertIsNone(s["videos_dir"])
+        self.assertEqual(s["videos_missing"], [])
+        self.assertEqual(s["videos"][H.VID]["crops_skipped"], "videos_dir not set")
+        self.assertEqual(s["n_problems"], 11)
+        self.assertFalse((out / "problem_set").exists())
 
     def test_config_keys(self):
         cfg_path = self.tmp / "cfg.yaml"
         base = {"csv": "c.csv", "eval_all": "e", "algo_root": "a", "out_dir": "o"}
-        for missing in ("eval_all", "csv"):
+        for missing in ("eval_all", "out_dir"):
             cfg_path.write_text(json_yaml({k: v for k, v in base.items() if k != missing}))
             with self.assertRaises(SystemExit):
                 load_config(cfg_path)
+        cfg_path.write_text(json_yaml({k: v for k, v in base.items() if k != "csv"}))
+        cfg = load_config(cfg_path)                  # csv is optional
+        self.assertIsNone(cfg["csv"])
+        self.assertIsNone(cfg["videos_dir"])
         cfg_path.write_text(json_yaml({k: v for k, v in base.items() if k != "algo_root"}))
         with self.assertRaises(SystemExit):   # neither algo_root nor tracking_dir
             load_config(cfg_path)

@@ -77,7 +77,8 @@ def write_config(path: Path, paths: dict, out_dir: Path, **extra) -> Path:
     """Config for the fixture: eval_all points at algo/eval_all (its all/ subfolder is used), tracking via algo_root."""
     import yaml
     cfg = {"csv": str(paths["csv"]), "eval_all": str(paths["algo_root"] / "eval_all"),
-           "algo_root": str(paths["algo_root"]), "out_dir": str(out_dir), "frame_base": 0,
+           "algo_root": str(paths["algo_root"]), "videos_dir": str(paths["root"] / "videos"),
+           "out_dir": str(out_dir), "frame_base": 0,
            "window_frames": 2, "crop_size": 224, "min_box_px": 32, "video_ids": None, "overwrite": False}
     cfg.update(extra)
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
