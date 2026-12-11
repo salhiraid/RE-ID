@@ -15,7 +15,7 @@ from dataset_generator.pipeline import run
 from . import helpers as H
 
 KIT = H.REPO / "reid_eval_kit"
-VENV_PY = H.REPO / ".venv" / "bin" / "python"
+VENV_PY = sys.executable  # the interpreter running the tests (works in any venv)
 
 
 def _road_box(P, frac, w, h):
