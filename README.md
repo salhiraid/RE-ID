@@ -35,3 +35,9 @@ reports/       phase reports
 ## Notes
 - Datasets are not stored in version control. Check licences before use (some vehicle re-ID sets are non-commercial).
 - No NVIDIA GPU was detected in the current environment; training needs a GPU machine.
+
+## Version control and progress tracking
+- The folder is a git repository. Commit at every gate, with the phase in the message (e.g. `phase0: gate 0 validated`).
+- `docs/STATUS.md` always shows the current phase, the current gate, and what is blocking. Agents read it first and update it when a gate changes.
+- `docs/DECISIONS.md` is the decision log; update it with each decision.
+- Data and model weights are git-ignored and never committed.
