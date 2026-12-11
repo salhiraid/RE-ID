@@ -1,7 +1,9 @@
 """Run: per video ID, read eval outputs and tracking, build problems, write problems.json; then (unless dry run) export crops.
 
-Video IDs are the tracking prediction file stems. Eval files are looked up per ID; an ID with predictions and no eval
-files still gets a problems.json (zero problems). An ID with eval files but no predictions is skipped and logged.
+Video IDs are the tracking prediction file stems (flat <id>.txt or <folder>/<id>.txt; <id>.time.txt is not a prediction).
+Eval files are looked up per ID; an ID with predictions and no eval files still gets a problems.json (zero problems).
+An ID with eval files but no predictions is skipped. Gaps are logged as one summary line each; the full lists go to
+summary.json. An ID with predictions in two places is an error for that ID and it is not processed.
 """
 from __future__ import annotations
 
@@ -12,13 +14,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .crops import export_video_crops, reset_video_dir
-from .inputs import (EVAL_KINDS, eval_folder, eval_ids, find_eval_files, find_tracking_file, find_video, read_csv_ids,
-                     tracking_folder, tracking_index, video_index)
+from .inputs import (EVAL_KINDS, eval_folder, eval_ids, eval_kind_counts, find_eval_files, find_video, read_csv_ids,
+                     scan_tracking, tracking_folder, video_index)
 from .parsers import parse_tracking, read_text
 from .problems import TYPE_ORDER, build_problems, number_problems
 
 log = logging.getLogger("problem_extractor")
 PROBLEM_CSV_FIELDS = ["video_id", "problem_id", "type", "frame", "hypo_ids", "gt_ids"]
+SUMMARY_LIST_SHOWN = 10
 
 
 def _git_root_of(path: Path) -> Optional[Path]:
@@ -34,6 +37,15 @@ def check_out_dir(out_dir: Path) -> None:
         raise SystemExit(f"refusing to write inside a git repository ({repo}); set out_dir elsewhere")
 
 
+def _log_list(what: str, ids: List[str]) -> None:
+    """One summary line for a list of ids: the count and the first few ids. The full list is in summary.json."""
+    if not ids:
+        return
+    shown = ", ".join(ids[:SUMMARY_LIST_SHOWN])
+    more = f" (+{len(ids) - SUMMARY_LIST_SHOWN} more)" if len(ids) > SUMMARY_LIST_SHOWN else ""
+    log.warning("%s; first %d: %s%s; full list in summary.json", what, min(len(ids), SUMMARY_LIST_SHOWN), shown, more)
+
+
 def run(cfg: dict, config_path: Path) -> dict:
     out = Path(cfg["out_dir"]).resolve()
     check_out_dir(out)
@@ -45,7 +57,8 @@ def run(cfg: dict, config_path: Path) -> dict:
         csv_ids = set(read_csv_ids(csv_path))
 
     tdir = tracking_folder(cfg)
-    index = tracking_index(tdir)
+    scan = scan_tracking(tdir)
+    index = scan.index
     edir = eval_folder(Path(cfg["eval_all"]).resolve())
     if not edir.is_dir():
         log.warning("eval folder %s does not exist; all eval files treated as missing", edir)
@@ -62,15 +75,18 @@ def run(cfg: dict, config_path: Path) -> dict:
         return wanted is None or vid in wanted
 
     ids_with_predictions = sorted(v for v in index if selected(v))
+    ids_duplicate = [v for v in ids_with_predictions if len(index[v]) > 1]
+    for vid in ids_duplicate:
+        log.error("%s: several prediction files %s; this id is not processed",
+                  vid, [str(p) for p in index[vid]])
+    ids_processed = [v for v in ids_with_predictions if len(index[v]) == 1]
     ids_with_eval = sorted(v for v in eval_ids(edir) if selected(v))
-    ids_skipped = sorted(set(ids_with_eval) - set(ids_with_predictions))
-    for vid in ids_skipped:
-        log.warning("%s: has eval files but no tracking prediction; skipped", vid)
-    ids_processed = ids_with_predictions
+    ids_eval_without_prediction = sorted(set(ids_with_eval) - set(ids_with_predictions))
     ids_without_eval = sorted(set(ids_processed) - set(ids_with_eval))
+    eval_unused = eval_kind_counts(edir)
     if not ids_processed:
-        raise SystemExit(f"no videos selected: {len(index)} tracking prediction(s) under {tdir}, "
-                         f"none selected by csv/video_ids")
+        raise SystemExit(f"no videos to process: {len(index)} tracking prediction id(s) under {tdir} "
+                         f"({len(ids_duplicate)} duplicate), none selected by csv/video_ids, or all duplicate")
 
     prob_root = out / "problems"
     set_root = out / "problem_set" / "videos"
@@ -95,33 +111,25 @@ def run(cfg: dict, config_path: Path) -> dict:
 
     all_rows: List[dict] = []
     videos: Dict[str, dict] = {}
+    for vid in ids_duplicate:
+        videos[vid] = {"errors": [f"several prediction files: {[str(p) for p in index[vid]]}"], "warnings": [],
+                       "missing_eval_files": [], "tracking_file": None}
     videos_missing: List[str] = []
     totals: Dict[str, int] = {t: 0 for t in TYPE_ORDER}
     for vid in ids_processed:
-        vs: dict = {"errors": [], "warnings": [], "missing_eval_files": [], "tracking_file": None}
+        tf = index[vid][0]
+        vs: dict = {"errors": [], "warnings": [], "missing_eval_files": [], "tracking_file": str(tf)}
         videos[vid] = vs
-        try:
-            tf = find_tracking_file(index, vid)
-        except ValueError as exc:
-            log.error(str(exc))
-            vs["errors"].append(str(exc))
-            tf = None
-        if tf is None:
-            log.warning("%s: no tracking file under %s/*/; treated as empty", vid, tdir)
-            vs["missing_eval_files"].append("tracking")
-        vs["tracking_file"] = str(tf) if tf else None
-        tracking, bad_tr = parse_tracking(read_text(tf) or "", cfg["frame_base"]) if tf else ({}, 0)
+        tracking, bad_tr = parse_tracking(read_text(tf) or "", cfg["frame_base"])
         if bad_tr:
             vs["warnings"].append(f"tracking: {bad_tr} bad lines skipped")
+            log.warning("%s: %d bad tracking lines skipped", vid, bad_tr)
 
         files = find_eval_files(edir, vid)
-        if vid in ids_without_eval:
-            log.warning("%s: no eval files in %s; problems.json written with zero problems", vid, edir)
         texts = {}
         for kind in EVAL_KINDS:
             if files[kind] is None:
                 vs["missing_eval_files"].append(kind)
-                log.warning("%s: missing eval file kind %s; treated as empty", vid, kind)
             texts[kind] = read_text(files[kind])
         try:
             records, info = build_problems(vid, texts["list_associations"], texts["significant_switchs"],
@@ -185,6 +193,15 @@ def run(cfg: dict, config_path: Path) -> dict:
         vs["label_source_counts"] = meta["label_source_counts"]
         log.info("%s: %d crops, %d rejected", vid, meta["n_crops"], len(meta["rejected_crops"]))
 
+    _log_list(f"{len(ids_eval_without_prediction)} id(s) have eval files but no tracking prediction; skipped",
+              ids_eval_without_prediction)
+    _log_list(f"{len(ids_without_eval)} predicted id(s) have no eval files; problems.json written with zero problems",
+              ids_without_eval)
+    if scan.timing_files_ignored:
+        log.info("%d timing/dotted .txt file(s) in %s ignored (not predictions)", scan.timing_files_ignored, tdir)
+    if eval_unused:
+        log.info("eval kinds present but not read: %s (see summary.json eval_kinds_unused)", eval_unused)
+
     prob_root.mkdir(parents=True, exist_ok=True)
     with open(prob_root / "problem_summary.csv", "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=PROBLEM_CSV_FIELDS)
@@ -193,9 +210,13 @@ def run(cfg: dict, config_path: Path) -> dict:
     summary = {
         "config": str(config_path), "dry_run": cfg["dry_run"], "csv": cfg.get("csv"), "videos_dir": videos_dir,
         "n_videos": len(ids_processed), "n_problems": sum(totals.values()), "by_type": totals,
+        "tracking_dir": str(tdir), "tracking_layout": {"flat": scan.flat, "subfolder": scan.subfolder},
+        "timing_files_ignored": scan.timing_files_ignored,
         "ids_with_predictions": ids_with_predictions, "ids_with_eval": ids_with_eval,
-        "ids_processed": ids_processed, "ids_skipped_no_predictions": ids_skipped,
-        "ids_without_eval": ids_without_eval, "videos_missing": videos_missing, "videos": videos,
+        "ids_processed": ids_processed, "ids_duplicate_prediction": ids_duplicate,
+        "ids_eval_without_prediction": ids_eval_without_prediction,
+        "ids_without_eval": ids_without_eval, "eval_kinds_unused": eval_unused,
+        "videos_missing": videos_missing, "videos": videos,
     }
     with open(prob_root / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)

@@ -2,7 +2,7 @@
 csv: null                                # optional filter on the video ids: the `id` column of this csv (utf-8, BOM ok). Ignored when video_ids is set
 eval_all: /path/to/eval_all              # folder with the per-video eval files; an all/ subfolder is used if it exists
 algo_root: /path/to/tracker_eval_root    # tracking predictions: <algo_root>/tracking_all/<folder>/<video_id>.txt
-tracking_dir: null                       # optional: tracking folder used directly (same layout, <folder>/<video_id>.txt); wins over algo_root
+tracking_dir: null                       # optional: tracking folder used directly. Predictions: <tracking_dir>/<video_id>.txt (flat) or <tracking_dir>/<folder>/<video_id>.txt; <id>.time.txt is ignored. Wins over algo_root
 videos_dir: /path/to/videos              # folder with the mp4/avi/mov files, found by id: <videos_dir>/<video_id>.<ext> (or one subfolder down); null = no crops
 frame_base: 0                            # 0 = eval and tracking frames are 0-based (default, open point); 1 = both shifted by -1
 out_dir: /path/to/problem_out            # never inside the git repo

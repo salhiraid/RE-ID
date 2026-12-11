@@ -6,14 +6,14 @@
 
 ## 1. Inputs (all paths in the YAML config)
 
-**Video ids.** The set of videos is the set of tracking prediction files: the id of `<tracking folder>/<folder>/<video_id>.txt` is the file stem. No CSV is needed.
+**Video ids.** The set of videos is the set of tracking prediction files: the id of each prediction file is its file stem. Prediction files are `<tracking folder>/<video_id>.txt` (flat) or `<tracking folder>/<folder>/<video_id>.txt`. No CSV is needed.
 
 | key | meaning |
 |---|---|
 | `csv` | optional, null by default. A CSV with an `id` column (UTF-8, a BOM is accepted; other columns are ignored). It is only a filter on the ids: used when `video_ids` is null. If it has no `id` column the run stops with the columns it found |
 | `eval_all` | folder with the per-video eval files of this run. If `<eval_all>/all/` exists it is used, else `eval_all` itself. Required |
-| `tracking_dir` | optional. Tracking folder used directly: `<tracking_dir>/<folder>/<video_id>.txt`. If set (not null), it wins over `algo_root` |
-| `algo_root` | used when `tracking_dir` is not set: tracking files are read from `<algo_root>/tracking_all/<folder>/<video_id>.txt`. One of `tracking_dir` / `algo_root` is required |
+| `tracking_dir` | optional. Tracking folder used directly. Predictions: `<tracking_dir>/<video_id>.txt` (flat) or `<tracking_dir>/<folder>/<video_id>.txt`. If set (not null), it wins over `algo_root` |
+| `algo_root` | used when `tracking_dir` is not set: tracking files are read from `<algo_root>/tracking_all/<folder>/<video_id>.txt` (same discovery rules as `tracking_dir`). One of `tracking_dir` / `algo_root` is required |
 | `videos_dir` | folder with the video files, found by id: `<videos_dir>/<video_id>.<ext>`, ext matched case-insensitively among `mp4`, `avi`, `mov`; if not at the top level, one subfolder down. null = no crops are written. A video that is not found is listed in `videos_missing` (the run goes on) |
 | `frame_base` | 0 (default, in the config) or 1. With 1, every eval frame and every tracking frame is shifted by -1 before lookup. Open point, see section 7 |
 | `out_dir` | output root; must not be inside a git repository |
@@ -26,10 +26,12 @@
 **Selection rules.**
 - Processed ids = predicted ids (after the `video_ids` / `csv` filter).
 - An id with predictions and no eval file at all: `problems.json` is written with zero problems, and the run logs it (`ids_without_eval`). Eval files missing for some kinds are logged per kind, as before.
-- An id with eval files but no predictions: skipped and logged (`ids_skipped_no_predictions`).
+- An id with eval files but no predictions: skipped (`ids_eval_without_prediction`).
+- An id with prediction files in two places (flat and subfolder, or two subfolders): an error for that id, logged once; the id is not processed (`ids_duplicate_prediction`, and its entry in `videos` has the error).
+- Gaps are not logged per id. Each gap (`ids_eval_without_prediction`, `ids_without_eval`) gives one summary line at the end of the run with the count and the first 10 ids; the full lists are in `summary.json`. Per-id messages remain for real errors (unreadable file, bad line count, duplicate prediction, eval parse error).
 - An id listed in `video_ids` with no predictions: logged as a warning.
 
-**Tracking file.** `<tracking folder>/<folder>/<video_id>.txt`, whitespace separated, one prediction per line:
+**Tracking file.** `<tracking folder>/<video_id>.txt` or `<tracking folder>/<folder>/<video_id>.txt`, whitespace separated, one prediction per line:
 
 ```
 frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy
@@ -39,9 +41,10 @@ frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx s
 - Everything after column 7 is ignored, whatever it contains and however many tokens it has (for example `[31`, `x:`, `visibility`).
 - A line with fewer than 8 columns, or a non-numeric score, is a bad line (counted, skipped).
 - `x, y` is assumed to be the **top-left corner** (MOT convention). Not confirmed on real data (section 4).
-- Lines starting with `#` are comments. The video id is the file stem (`<video_id>.txt`). Two files for one id is an error for that video.
+- Lines starting with `#` are comments. The video id is the file stem (`<video_id>.txt`). Two files for one id is an error for that id (not processed).
+- **Timing files are not predictions.** A `.txt` whose stem contains a dot (e.g. `549.time.txt`) is ignored silently and counted in `timing_files_ignored`. The count includes any other dotted stem.
 
-**Eval files.** `<eval folder>/<video_id>.<kind>.txt` or `<eval folder>/<video_id>_vehicle.<kind>.txt` (the `_vehicle` form wins if both exist). Kinds:
+**Eval files.** `<eval folder>/<video_id>.<kind>.txt` or `<eval folder>/<video_id>_vehicle.<kind>.txt` (the `_vehicle` form wins if both exist). Kinds read by the parsers:
 
 | kind | format | parsed as |
 |---|---|---|
@@ -51,6 +54,8 @@ frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx s
 | `track` | summary lines (regexes below) | missed GT ids and false hypo ids |
 
 Track summary regexes (as specified): `Recall Missed GT ids (due to coverage)\s*:(.*)$`, `Recall Missed GT ids (due to late init)\s*:(.*)$`, `Recall Missed GT ids (due to Switch/Swap)\s*:(.*)$`, `Number of missed GT ids (due to Switch/Swap)\s*:(\d+)`, and `(?:Precision problematic Hypothesis ids|Precision False hypo ids)\s*:(.*)$`. Lists are `;`-separated integers. The count line is only cross-checked against the list length (a warning is logged on mismatch).
+
+Eval file kinds present in the folder that are not read (anything other than the four kinds above, e.g. `significant_swaps`, `misses`) are not parsed. They are counted over the whole eval folder in `eval_kinds_unused` in `summary.json`, and they do not make an id an eval id.
 
 Eval frames (switch K, swap frame) are shifted by `-frame_base`; an event that becomes negative is dropped with a warning.
 
@@ -83,7 +88,7 @@ Output: `<out_dir>/problems/<video_id>/problems.json`, a JSON list of records:
 
 Summaries:
 - `<out_dir>/problems/problem_summary.csv`: `video_id, problem_id, type, frame, hypo_ids, gt_ids` (one row per problem; id lists joined with `;`).
-- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts. Id lists: `ids_with_predictions`, `ids_with_eval`, `ids_processed`, `ids_skipped_no_predictions`, `ids_without_eval`; `videos_missing` (ids whose video was not found under `videos_dir`); per video `crops_skipped` when no crops were written (`videos_dir not set` or `video not found`).
+- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts. Id lists: `ids_with_predictions`, `ids_with_eval`, `ids_processed`, `ids_duplicate_prediction`, `ids_eval_without_prediction`, `ids_without_eval`; `videos_missing` (ids whose video was not found under `videos_dir`); per video `crops_skipped` when no crops were written (`videos_dir not set` or `video not found`). Discovery: `tracking_dir` (the folder used), `tracking_layout` (`flat`, `subfolder` prediction file counts), `timing_files_ignored`, `eval_kinds_unused` (eval file count per kind not read by the parsers, e.g. `{"significant_swaps": 1000, "misses": ...}`).
 
 ## 3. Problem crop dataset
 
@@ -129,7 +134,7 @@ The kit loader reads the track-level `identity_id`; a null identity falls back t
 3. **Switch label rule**: the switch's `gt_ids` (common GT; if none, the unique GT of h1, else of h2) decides the crop label. The fallback to h1 or h2 gives a label even when the two hypotheses share no GT. If the label should use only the common GT, the fallback cases must become `unknown`.
 4. **"The" GT of a swap** is the association set of its hypothesis: label only when that set has exactly one GT id. Several or none gives `unknown`.
 5. **Tracking prediction line**: score is column 6 and category is column 7; both are required (a line with fewer than 8 columns is bad). The tracker's `quality`, `assoc`, `[31 ...]` and velocity columns are not used.
-6. **`tracking_dir`** has the same layout as `tracking_all`: one subfolder level, `<folder>/<video_id>.txt`.
+6. **`tracking_dir`** (and `algo_root/tracking_all`) accepts both layouts: flat `<video_id>.txt` and one subfolder level `<folder>/<video_id>.txt`. Files with a dot in the stem (`<id>.time.txt`) are not predictions.
 7. **`eval_all`**: `<eval_all>/all/` is used if it exists, else `eval_all` itself.
 8. Free-line swap format `frame id [id ...]`: the first integer is the frame, every further integer is a hypo id (one swap record each).
 9. Dict-literal swap format: values are lists of `(frame, hypo)` pairs. Other shapes are a parse error for that video.
@@ -143,6 +148,7 @@ The kit loader reads the track-level `identity_id`; a null identity falls back t
 - parsers: associations, switches, swaps in all three forms, track summary, prediction lines (exact line shape, variable extra tokens, category as text, bad lines, frame base), file discovery (id = file stem, eval ids from file names, video lookup by id with upper-case extension and one subfolder), CSV (BOM accepted, no `Video_file` needed, no `id` is an error);
 - problems: swap at frame 10, switch GT rule, counts, first/last boxes, frame base, identity label rules (single, several, none);
 - crops on a synthetic mp4: counts, one copy per problem (files and tracks), rejections, labels and `label_source_counts`, roles, pixel check of the event frame, several-GT switch (ambiguous), no-GT swap (unknown), no crops for miss/precision, load with the kit loader;
+- tracking layouts: flat folder discovered, `.time.txt` ignored and counted, same id in both layouts is an error for that id (logged once), one summary line per gap with the full list in summary.json, unread eval kinds reported in `eval_kinds_unused`;
 - pipeline: dry run, missing files, `tracking_dir` wins over `algo_root`, `eval_all` pointing at `all/`, ids from predictions only (csv as filter, eval-only ids skipped), prediction without eval gives an empty problems.json, video found by id in a subfolder, missing video listed and run continues, `videos_dir` null gives no crops, config checks (csv optional), refusal inside the repo, overwrite guard, CLI.
 
 ## 6. Not done
@@ -161,3 +167,4 @@ Still open:
 4. The `Number of missed GT ids (due to Switch/Swap)` regex does not accept a space before the number. Should it?
 5. The old visualizer script is not in the repository. Send it, or confirm that the regexes in the spec are the reference.
 6. Real `swaps` files of the free-line and dict-literal forms have not been checked (section 4, items 8-9).
+7. **Swap source**: the folder has eval files of kind `significant_swaps` (not read by the parsers yet; see `eval_kinds_unused`). Should they replace `swaps` as the swap source, or complement it (both read, one swap record per (frame, hypo) after dedupe)? Not decided; no parser change in this version.

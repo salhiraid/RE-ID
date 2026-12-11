@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, NamedTuple, Optional, Set
 
 import yaml
 
@@ -35,7 +35,7 @@ def load_config(path: Path, dry_run: bool = False) -> dict:
 
 
 def tracking_folder(cfg: dict) -> Path:
-    """tracking_dir if set (wins), else <algo_root>/tracking_all. Both hold <folder>/<video_id>.txt one level down."""
+    """tracking_dir if set (wins), else <algo_root>/tracking_all. Predictions are read by scan_tracking (flat or one level down)."""
     if cfg.get("tracking_dir"):
         return Path(cfg["tracking_dir"]).resolve()
     return (Path(cfg["algo_root"]) / "tracking_all").resolve()
@@ -57,14 +57,40 @@ def read_csv_ids(csv_path: Path) -> List[str]:
     return sorted(i for i in ids if i)
 
 
-def tracking_index(root: Path) -> Dict[str, List[Path]]:
-    """Map video id -> tracking txt files under <root>/<folder>/. The video id is the file stem."""
+class TrackingScan(NamedTuple):
+    index: Dict[str, List[Path]]   # video id -> prediction files (any layout)
+    flat: int                      # prediction files found as <root>/<id>.txt
+    subfolder: int                 # prediction files found as <root>/<folder>/<id>.txt
+    timing_files_ignored: int      # .txt files whose stem has a dot (e.g. <id>.time.txt): not predictions
+
+
+def scan_tracking(root: Path) -> TrackingScan:
+    """Prediction files under root, in two layouts: flat <root>/<id>.txt and <root>/<folder>/<id>.txt.
+    The video id is the file stem. A file is a prediction only if its stem has no dot; a stem with a dot
+    (e.g. 549.time.txt, a timing file) is not a prediction and is only counted."""
     index: Dict[str, List[Path]] = {}
+    flat = subfolder = timing = 0
     if not root.is_dir():
-        return index
-    for p in sorted(root.glob("*/*.txt")):
+        return TrackingScan(index, 0, 0, 0)
+    candidates = [(p, "flat") for p in sorted(root.glob("*.txt"))] + \
+                 [(p, "subfolder") for p in sorted(root.glob("*/*.txt"))]
+    for p, layout in candidates:
+        if not p.is_file():
+            continue
+        if "." in p.stem:
+            timing += 1
+            continue
         index.setdefault(p.stem, []).append(p)
-    return index
+        if layout == "flat":
+            flat += 1
+        else:
+            subfolder += 1
+    return TrackingScan(index, flat, subfolder, timing)
+
+
+def tracking_index(root: Path) -> Dict[str, List[Path]]:
+    """Map video id -> prediction files (both layouts, see scan_tracking)."""
+    return scan_tracking(root).index
 
 
 def find_tracking_file(index: Dict[str, List[Path]], video_id: str) -> Optional[Path]:
@@ -106,6 +132,22 @@ def eval_ids(edir: Path) -> Set[str]:
                 stem = p.name[: -len(suffix)]
                 ids.add(stem[: -len("_vehicle")] if stem.endswith("_vehicle") else stem)
     return ids
+
+
+def eval_kind_counts(edir: Path) -> Dict[str, int]:
+    """Eval files per kind over the whole folder, for kinds the parsers do not read (not in EVAL_KINDS).
+    File names are <id>.<kind>.txt or <id>_vehicle.<kind>.txt. Nothing is parsed; this only reports."""
+    counts: Dict[str, int] = {}
+    if not edir.is_dir():
+        return counts
+    for p in edir.iterdir():
+        if not p.is_file() or not p.name.endswith(".txt"):
+            continue
+        parts = p.name[: -len(".txt")].split(".")
+        if len(parts) != 2 or parts[1] in EVAL_KINDS:
+            continue
+        counts[parts[1]] = counts.get(parts[1], 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def video_index(root: Path) -> Dict[str, Dict[str, List[Path]]]:

@@ -216,7 +216,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(s["ids_with_predictions"], [H.VID])
         self.assertEqual(s["ids_with_eval"], [H.VID, "303"])
         self.assertEqual(s["ids_processed"], [H.VID])
-        self.assertEqual(s["ids_skipped_no_predictions"], ["303"])
+        self.assertEqual(s["ids_eval_without_prediction"], ["303"])
         self.assertEqual(s["ids_without_eval"], [])
         self.assertEqual(sorted(s["videos"]), [H.VID])
         self.assertFalse((out / "problems" / "303").exists())
@@ -319,6 +319,93 @@ class PipelineTest(unittest.TestCase):
                            cwd=str(H.REPO), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("dry_run=True videos=1 problems=11", r.stdout)
+
+
+class TrackingLayoutTest(unittest.TestCase):
+    """Flat <tracking_dir>/<id>.txt and <tracking_dir>/<folder>/<id>.txt, timing files, duplicates, gap summaries."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="probex_layout_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.paths = H.make_fixture(self.tmp / "fx")
+        self.algo = self.paths["algo_root"]
+        self.flat = self.tmp / "flat"
+        self.flat.mkdir()
+        (self.flat / f"{H.VID}.txt").write_text(H.tracking_text(), encoding="utf-8")
+
+    def _cfg(self, tracking_dir: Path, out: Path, **extra) -> Path:
+        return H.write_config(self.tmp / "cfg.yaml", self.paths, out, tracking_dir=str(tracking_dir),
+                              algo_root=str(self.tmp / "does_not_exist"), **extra)
+
+    def _pred(self, folder: Path, vid: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{vid}.txt").write_text(H.prediction_line(0, 7, H.BOXES[7]) + "\n", encoding="utf-8")
+
+    def test_flat_layout_is_discovered(self):
+        out = self.tmp / "out"
+        cfg = self._cfg(self.flat, out)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual(s["tracking_layout"], {"flat": 1, "subfolder": 0})
+        self.assertEqual(s["ids_with_predictions"], [H.VID])
+        self.assertEqual(s["ids_processed"], [H.VID])
+        self.assertEqual(s["n_problems"], 11)
+        self.assertEqual(s["videos"][H.VID]["tracking_file"], str((self.flat / f"{H.VID}.txt").resolve()))
+
+    def test_timing_file_is_ignored_and_counted(self):
+        (self.flat / f"{H.VID}.time.txt").write_text("0 0.0\n1 0.1\n", encoding="utf-8")
+        out = self.tmp / "out"
+        cfg = self._cfg(self.flat, out)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual(s["timing_files_ignored"], 1)
+        self.assertEqual(s["ids_with_predictions"], [H.VID])
+        self.assertEqual(s["tracking_layout"]["flat"], 1)
+        self.assertFalse(any("." in v for v in s["ids_processed"]))
+
+    def test_both_layouts_with_same_id_is_an_error_for_that_id_logged_once(self):
+        self._pred(self.flat / "exp1", H.VID)                 # same id as the flat file, in a subfolder
+        self._pred(self.flat, "202")                           # a second, clean id
+        out = self.tmp / "out"
+        cfg = self._cfg(self.flat, out, csv=None)
+        with self.assertLogs("problem_extractor", level="ERROR") as cm:
+            s = run(load_config(cfg, dry_run=True), cfg)
+        dup_lines = [r for r in cm.output if "several prediction files" in r]
+        self.assertEqual(len(dup_lines), 1, cm.output)
+        self.assertEqual(s["ids_duplicate_prediction"], [H.VID])
+        self.assertEqual(s["ids_processed"], ["202"])
+        self.assertTrue(s["videos"][H.VID]["errors"])
+        self.assertFalse((out / "problems" / H.VID).exists())
+        self.assertTrue((out / "problems" / "202" / "problems.json").is_file())
+
+    def test_gap_lists_give_one_summary_line_each_and_full_list_in_json(self):
+        for i in range(1, 13):
+            (self.paths["algo_root"] / "eval_all" / "all" / f"30{i:02d}.track.txt").write_text(H.TRACK, encoding="utf-8")
+            self._pred(self.flat / "exp2", f"40{i:02d}")
+        out = self.tmp / "out"
+        cfg = self._cfg(self.flat, out, csv=None)
+        with self.assertLogs("problem_extractor", level="WARNING") as cm:
+            s = run(load_config(cfg, dry_run=True), cfg)
+        eval_gap = [r for r in cm.output if "no tracking prediction" in r]
+        pred_gap = [r for r in cm.output if "have no eval files" in r]
+        self.assertEqual(len(eval_gap), 1, cm.output)
+        self.assertEqual(len(pred_gap), 1, cm.output)
+        self.assertIn("first 10", eval_gap[0])
+        self.assertIn("3001", eval_gap[0])
+        self.assertNotIn("3011", eval_gap[0])
+        self.assertEqual([r for r in cm.output if "3001" in r], eval_gap)   # no per-id line for these ids
+        self.assertEqual(s["ids_eval_without_prediction"], [f"30{i:02d}" for i in range(1, 13)])
+        self.assertEqual(s["ids_without_eval"], [f"40{i:02d}" for i in range(1, 13)])
+
+    def test_eval_kinds_not_read_are_reported_and_not_used(self):
+        edir = self.paths["algo_root"] / "eval_all" / "all"
+        (edir / f"{H.VID}.significant_swaps.txt").write_text(H.SWAPS, encoding="utf-8")
+        (edir / "102_vehicle.misses.txt").write_text("10 7\n", encoding="utf-8")
+        (edir / "103.misses.txt").write_text("10 7\n", encoding="utf-8")
+        out = self.tmp / "out"
+        cfg = self._cfg(self.flat, out, csv=None)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual(s["eval_kinds_unused"], {"misses": 2, "significant_swaps": 1})
+        self.assertEqual(s["ids_with_eval"], [H.VID])          # unread kinds do not make an id an eval id
+        self.assertEqual(s["videos"][H.VID]["eval_files"]["swaps"], f"{H.VID}_vehicle.swaps.txt")
 
 
 def json_yaml(d: dict) -> str:
