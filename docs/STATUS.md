@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | 0 Intake and baseline | in progress | GATE 0 pending | 2026-12-11 | Plan v0.2 |
 | 1 Failure analysis | not started | — | — | — |
-| 2 Datasets and benchmark | not started | — | — | — |
+| 2 Datasets and benchmark | in progress (car dataset pipeline spec + dataset-builder agent) | GATE 2 pending | 2026-12-11 | Waiting for sample files and open questions in docs/DATASET_PIPELINE.md section 8 |
 | 3 Model | not started | — | — | — |
 | 4–6 Tracker, tracker eval, productization | deferred | — | — | — |
 

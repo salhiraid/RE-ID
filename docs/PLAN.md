@@ -43,6 +43,12 @@ All metrics are computed on the problem-track set and on the internal re-ID benc
 - **Format (body type) accuracy** and **color accuracy**, per attribute class, plus confusion matrices.
 - **Track-level attribute vote accuracy:** majority vote over the track's crops vs the GT attribute.
 
+### 2.6 Difficulty bins (evaluation protocol, from eval.png)
+- Every crop pair is labelled same-object / different-object and described on four axes: **Δ position** (3D distance), **Δ azimuth** (viewpoint angle difference), **occlusion**, and **keypoints**.
+- Metrics (TPR at FPR, FP counts, acceptance rate) are reported per bin on each axis and per test video, then pooled and averaged over all videos with confidence intervals.
+- Validation videos fix the decision threshold once; test videos use that threshold.
+- Keypoints need a source (open question, see `docs/DATASET_PIPELINE.md` section 8).
+
 ### 2.5 Efficiency
 - Params, FLOPs, embedding dimension, latency per crop on target hardware (once known).
 
@@ -68,6 +74,7 @@ All metrics are computed on the problem-track set and on the internal re-ID benc
 **GATE 1 — you validate:** cause distribution and which causes the re-ID model should target.
 
 ### Phase 2 — Datasets and internal benchmark
+- **Car dataset creation** from the remote repository (videos / annotations / calibration): see `docs/DATASET_PIPELINE.md`, built by the `dataset-builder` agent.
 Open dataset candidates (verify license first):
 - **VeRi-776**, **VehicleID**, **VERI-Wild**, **CityFlow-ReID / AI City Challenge** (vehicle re-ID, with multi-camera data)
 - **VRIC**, **VehicleX / synthetic** (optional, for domain gap)
