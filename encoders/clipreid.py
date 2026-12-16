@@ -17,10 +17,10 @@ import numpy as np
 from . import common
 
 MODEL_NAME = "clipreid"
-INPUT_SIZE = common.INPUT_HW  # (256, 128)
+INPUT_SIZE = (256, 256)  # (H, W): the VeRi checkpoints were trained at 256x256 (decided by the user)
 MEAN = (0.48145466, 0.4578275, 0.40821073)  # CLIP
 STD = (0.26862954, 0.26130258, 0.27577711)
-OFFICIAL_CONFIG: str | None = None  # relative to REID_REPO; to be decided (see module docstring)
+OFFICIAL_CONFIG: str | None = "configs/veri/cnn_prom.yml"  # CNN checkpoint (has prompt_learner keys); relative to REID_REPO
 EMBEDDING_DIM: int | None = None  # set on the first encode() call
 
 
@@ -32,7 +32,12 @@ def _load_cfg(repo: Path):
     except ImportError as exc:
         raise ImportError(f"could not import the official 'config' package from REID_REPO={repo} (it needs yacs, which is not installed here)") from exc
     cfg = default_cfg.clone()
-    cfg.merge_from_file(str(repo / OFFICIAL_CONFIG))
+    # the official yaml can have empty sections (a commented-out DATASETS reads as None): drop them before merging
+    import yaml
+    from yacs.config import CfgNode
+    with open(repo / OFFICIAL_CONFIG, encoding="utf-8") as f:
+        data = {k: v for k, v in (yaml.safe_load(f) or {}).items() if v is not None}
+    cfg.merge_from_other_cfg(CfgNode(data))
     cfg.defrost()
     cfg.MODEL.SIE_CAMERA = False  # zero-shot pass: SIE off
     cfg.MODEL.SIE_VIEW = False

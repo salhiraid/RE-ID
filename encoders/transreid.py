@@ -16,7 +16,7 @@ import numpy as np
 from . import common
 
 MODEL_NAME = "transreid"
-INPUT_SIZE = common.INPUT_HW  # (256, 128)
+INPUT_SIZE = (256, 256)  # (H, W): the VeRi checkpoints were trained at 256x256 (decided by the user)
 MEAN = (0.5, 0.5, 0.5)
 STD = (0.5, 0.5, 0.5)
 # VeRi-776 config named in the official README (evaluation example). Relative to REID_REPO.
@@ -32,9 +32,9 @@ def _load_cfg(repo: Path):
     cfg = default_cfg.clone()
     cfg.merge_from_file(str(repo / OFFICIAL_CONFIG))
     cfg.defrost()
-    cfg.MODEL.SIE_CAMERA = False  # zero-shot pass: SIE off
+    cfg.MODEL.SIE_CAMERA = True  # the VeRi checkpoint has base.sie_embed: SIE is built on, every crop gets camera 0 and view 0
     cfg.MODEL.SIE_VIEW = False
-    cfg.INPUT.SIZE_TRAIN = list(INPUT_SIZE)  # match the 256x128 input of this encoder
+    cfg.INPUT.SIZE_TRAIN = list(INPUT_SIZE)  # match the 256x256 input of this encoder
     cfg.INPUT.SIZE_TEST = list(INPUT_SIZE)
     cfg.MODEL.PRETRAIN_CHOICE = "self"  # do not load the ImageNet pretrain path; the full checkpoint is loaded below
     cfg.freeze()
@@ -51,7 +51,9 @@ def _build():
         raise ImportError(f"could not import model.make_model from REID_REPO={repo}; check that it is the official TransReID repository") from exc
     cfg = _load_cfg(repo)
     state = common.load_state_dict(weights, device)
-    model = make_model(cfg, num_class=common.classifier_size(state), camera_num=1, view_num=1)  # camera/view counts unused: SIE off
+    # SIE table size comes from the checkpoint (160 rows here); view_num 1, so the index is camera 0 * 1 + view 0
+    sie_rows = int(state["base.sie_embed"].shape[0]) if "base.sie_embed" in state else 1
+    model = make_model(cfg, num_class=common.classifier_size(state), camera_num=sie_rows, view_num=1)
     model.load_state_dict(state, strict=True)
     model.eval().to(device)
     return model, device
@@ -68,6 +70,9 @@ def encode(images):
     batch = common.to_model_batch(images, INPUT_SIZE, MEAN, STD)
     if len(batch) == 0:
         return np.zeros((0, EMBEDDING_DIM or 0), dtype=np.float32)
-    out = common.forward_features(model, batch, device, cam_label=None, view_label=None)
+    import torch
+
+    zeros = torch.zeros(len(batch), dtype=torch.long, device=device)  # one camera and one view for every crop (zero-shot SIE, label 0)
+    out = common.forward_features(model, batch, device, cam_label=zeros, view_label=zeros)
     EMBEDDING_DIM = int(out.shape[1])
     return out

@@ -14,7 +14,7 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 # ---- association maps -------------------------------------------------------------------------
 _ASSOC_LINE = re.compile(r"\{([^{}]*)\}\s*,\s*\{([^{}]*)\}")
 _SWITCH_LINE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*-->\s*(\d+)")
-_QUOTED_SWAP = re.compile(r'^\s*"[^"]*"\s+(\d+)\s+(\d+)(?!\d)')
+_QUOTED_SWAP = re.compile(r'"[^"]*"\s+(\d+)\s+(\d+)(?!\d)')  # every record on a line
 _TRACK_PATTERNS = {
     "missed_cov": re.compile(r"Recall Missed GT ids \(due to coverage\)\s*:(.*)$"),
     "missed_init": re.compile(r"Recall Missed GT ids \(due to late init\)\s*:(.*)$"),
@@ -82,9 +82,9 @@ def parse_swaps(text: str) -> List[Tuple[int, int]]:
     for line in stripped.splitlines():
         if not line.strip():
             continue
-        m = _QUOTED_SWAP.match(line)
-        if m is not None:
-            out.append((int(m.group(1)), int(m.group(2))))
+        recs = _QUOTED_SWAP.findall(line)
+        if recs:
+            out.extend((int(f), int(h)) for f, h in recs)
             continue
         ints = [int(t) for t in re.findall(r"-?\d+", line)]
         if len(ints) >= 2:
@@ -138,23 +138,38 @@ def parse_track_summary(text: str) -> dict:
     return res
 
 
+N_KEYPOINTS = 31
+
+
 class Pred(NamedTuple):
-    """One tracker prediction. x, y is the top-left corner (MOT convention, assumed; see docs)."""
+    """One tracker prediction. x, y is the top-left corner (MOT convention, assumed; see docs).
+    visible: 31 keypoint flags (visibility != 0); vel: vx, vy, svx, svy. Both None when the line is short."""
     x: float
     y: float
     w: float
     h: float
     score: float
     category: str
+    visible: Optional[Tuple[bool, ...]] = None
+    vel: Optional[Tuple[float, float, float, float]] = None
+
+
+def _keypoints_and_velocity(parts: List[str]) -> Tuple[Optional[tuple], Optional[tuple]]:
+    """Columns 10..102 (31 keypoint triples x y visibility) and 103..106 (vx vy svx svy); (None, None) unless exactly 107 columns."""
+    if len(parts) != 107:
+        return None, None
+    visible = tuple(float(parts[12 + 3 * k]) != 0 for k in range(N_KEYPOINTS))
+    return visible, tuple(float(v) for v in parts[103:107])
 
 
 def parse_tracking(text: str, frame_base: int = 0) -> Tuple[Dict[int, Dict[int, Pred]], int]:
     """Tracker predictions -> ({track_id: {frame: Pred}}, bad lines).
 
-    Line shape (whitespace separated):
-      frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy
+    Line shape (whitespace separated, 107 columns in the real export; see docs/PROBLEM_REID_V2.md section 1):
+      frame id x y w h score category -3.4e38 -1 [31 keypoint triples x y visibility] vx vy svx svy
     Columns 0-5 are frame, id, x, y, w, h; column 6 is the score (must be a number), column 7 the category (kept as
-    text). Everything after column 7 is ignored, whatever it contains and however many tokens it has.
+    text). Columns 8-9 are ignored. A line that is not exactly 107 columns keeps its first 8 columns, gives keypoints
+    and velocity as None, and is counted in the bad lines.
     Lines starting with # are comments. `frame_base` 1 shifts frames by -1 to 0-based indices. If a track has two
     boxes in one frame, the first one is kept. Frames that become negative are counted as bad lines.
     """
@@ -171,13 +186,16 @@ def parse_tracking(text: str, frame_base: int = 0) -> Tuple[Dict[int, Dict[int, 
         try:
             frame, tid = int(float(parts[0])) - frame_base, int(float(parts[1]))
             x, y, w, h, score = (float(v) for v in parts[2:7])
+            visible, vel = _keypoints_and_velocity(parts)
         except ValueError:
             bad += 1
             continue
         if frame < 0:
             bad += 1
             continue
-        boxes[tid].setdefault(frame, Pred(x, y, w, h, score, parts[7]))
+        if visible is None:  # not 107 columns: the box is kept, keypoints and velocity unknown, counted as bad
+            bad += 1
+        boxes[tid].setdefault(frame, Pred(x, y, w, h, score, parts[7], visible, vel))
     return dict(boxes), bad
 
 

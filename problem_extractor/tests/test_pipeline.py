@@ -12,7 +12,7 @@ import cv2
 
 from problem_extractor.crops import export_video_crops
 from problem_extractor.inputs import load_config
-from problem_extractor.parsers import parse_tracking
+from problem_extractor.parsers import parse_associations, parse_tracking
 from problem_extractor.pipeline import check_out_dir, run
 from problem_extractor.problems import build_problems, number_problems
 
@@ -29,8 +29,10 @@ def _load_kit_loader():
 
 
 class CropExportTest(unittest.TestCase):
-    """Fixture (window 2): swap_1 on hypo 7; switch_1 7-->8; switch_2 7-->11; switch_3 9-->12; switch_4 12-->13;
-    switch_5 10-->7. One copy per (problem, hypo, frame): 5+10+10+5+10+5 = 45 crops, 5 cut by edge, 5 too small."""
+    """Fixture (window 2, SWITCH_START): swap_1 on hypo 7 at T=10; switches sorted by T: switch_1 10-->7 (T=0),
+    switch_2 7-->8 (T=10), switch_3 7-->11 (T=20), switch_4 9-->12 (T=30), switch_5 12-->13 (T=40).
+    One copy per (problem, hypo, frame): 5+(3+5+3+3+5+3)=35 crops; 5 cut by edge (hypo 9, frames 28-32), 3 too small
+    (hypo 10, frames 0-2)."""
 
     @classmethod
     def setUpClass(cls):
@@ -48,18 +50,18 @@ class CropExportTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_crop_counts_and_rejections(self):
-        self.assertEqual(self.meta["n_crops"], 45)
-        self.assertEqual(sum(len(t["crops"]) for t in self.meta["tracks"]), 45)
+        self.assertEqual(self.meta["n_crops"], 35)
+        self.assertEqual(sum(len(t["crops"]) for t in self.meta["tracks"]), 35)
         reasons = sorted(r["reason"] for r in self.meta["rejected_crops"])
-        self.assertEqual(reasons, ["cut_by_edge"] * 5 + ["too_small"] * 5)
+        self.assertEqual(reasons, ["cut_by_edge"] * 5 + ["too_small"] * 3)
         self.assertEqual(sorted(self.tracks), sorted([
-            "101_swap_1_7", "101_switch_1_7", "101_switch_1_8", "101_switch_2_7", "101_switch_2_11",
-            "101_switch_3_12", "101_switch_4_12", "101_switch_4_13", "101_switch_5_7"]))
+            "101_swap_1_7", "101_switch_1_7", "101_switch_2_7", "101_switch_2_8", "101_switch_3_7",
+            "101_switch_3_11", "101_switch_4_12", "101_switch_5_12", "101_switch_5_13"]))
 
     def test_copies_are_per_problem_and_on_disk(self):
-        # hypo 7 frame 10 is requested by swap_1 and switch_1: two copies, two files, two tracks
+        # hypo 7 frame 10 is requested by swap_1 and switch_2: two copies, two files, two tracks
         a = self.base / "crops" / "101_swap_1" / "7" / "10.jpg"
-        b = self.base / "crops" / "101_switch_1" / "7" / "10.jpg"
+        b = self.base / "crops" / "101_switch_2" / "7" / "10.jpg"
         self.assertTrue(a.is_file() and b.is_file())
         self.assertTrue(a.read_bytes() and b.read_bytes())
         files = [c["crop_file"] for t in self.meta["tracks"] for c in t["crops"]]
@@ -68,28 +70,31 @@ class CropExportTest(unittest.TestCase):
             self.assertTrue((self.base / rel).is_file(), rel)
             self.assertRegex(rel, r"^crops/101_(swap|switch)_\d+/\d+/\d+\.jpg$")
         self.assertEqual(self.tracks["101_swap_1_7"]["crops"][2]["crop_file"], "crops/101_swap_1/7/10.jpg")
-        self.assertEqual(self.tracks["101_switch_1_7"]["crops"][2]["crop_file"], "crops/101_switch_1/7/10.jpg")
+        self.assertEqual(self.tracks["101_switch_2_7"]["crops"][2]["crop_file"], "crops/101_switch_2/7/10.jpg")
         for t in self.meta["tracks"]:
             self.assertEqual(t["tracklet_id"], f"{t['problem_id']}_{t['hypo_id']}")
 
-    def test_identity_labels_follow_problem_gt(self):
-        # switch labels come from the switch's GT (common GT, else unique GT of h1 or h2), swaps from their hypo
+    def test_labels_come_from_the_annotation_iou(self):
+        # helpers.annotation_xml: annotation 41 = hypo 7's box, 42 = hypo 8's box on every frame; 11, 12, 13 have none
         ids = {k: (t["identity_id"], t["label_source"]) for k, t in self.tracks.items()}
-        self.assertEqual(ids["101_swap_1_7"], ("1", "swap_gt"))
-        self.assertEqual(ids["101_switch_1_7"], ("1", "switch_gt"))
-        self.assertEqual(ids["101_switch_1_8"], ("1", "switch_gt"))   # per-hypo association of 8 (GT 2) is not used
-        self.assertEqual(ids["101_switch_2_11"], ("1", "switch_gt"))
-        self.assertEqual(ids["101_switch_3_12"], ("3", "switch_gt"))
-        self.assertEqual(ids["101_switch_5_7"], ("4", "switch_gt"))
-        self.assertEqual(ids["101_switch_4_12"], (None, "unknown"))   # no GT for either hypo
-        self.assertEqual(ids["101_switch_4_13"], (None, "unknown"))
+        self.assertEqual(ids["101_swap_1_7"], ("41", "annotation_iou"))
+        self.assertEqual(ids["101_switch_1_7"], ("41", "annotation_iou"))
+        self.assertEqual(ids["101_switch_2_7"], ("41", "annotation_iou"))
+        self.assertEqual(ids["101_switch_2_8"], ("42", "annotation_iou"))
+        self.assertEqual(ids["101_switch_3_11"], (None, "unlabelled"))
+        self.assertEqual(ids["101_switch_4_12"], (None, "unlabelled"))
+        self.assertEqual(ids["101_switch_5_13"], (None, "unlabelled"))
+        self.assertEqual(self.tracks["101_swap_1_7"]["assoc_gt_ids"], [1])          # association kept for reference
+        self.assertEqual(self.tracks["101_switch_2_8"]["assoc_gt_ids"], [2])
+        self.assertEqual(self.tracks["101_switch_3_11"]["assoc_gt_ids"], [5, 6])
         for t in self.tracks.values():
             for c in t["crops"]:
-                self.assertEqual(c["identity_id"], t["identity_id"])
-                self.assertEqual(c["label_source"], t["label_source"])
-        self.assertEqual(self.meta["label_source_counts"], {"swap_gt": 5, "switch_gt": 30, "unknown": 10})
-        notes = sorted(n["track_id"] for n in self.meta["identity_notes"])
-        self.assertEqual(notes, ["101_switch_4_12", "101_switch_4_13"])
+                self.assertEqual(c["label_source"], "annotation_iou" if c["identity_id"] else "unlabelled")
+                if t["kind"] == "history" and t["problem_id"] == "101_swap_1":
+                    self.assertEqual(c["identity_id"], t["identity_id"])
+        self.assertEqual(sum(self.meta["label_source_counts"].values()), self.meta["n_crops"])
+        self.assertEqual(self.meta["identity_notes"], [])
+        self.assertEqual(self.meta["source"]["annotation_file"], str(self.paths["root"] / "annotation" / f"{H.VID}.xml"))
 
     def test_roles_and_offsets_per_problem(self):
         by_frame = {c["frame"]: c for c in self.tracks["101_swap_1_7"]["crops"]}
@@ -98,9 +103,10 @@ class CropExportTest(unittest.TestCase):
         self.assertEqual(by_frame[10]["frame_offset_to_event"], 0)
         self.assertEqual(by_frame[8]["role"], "window")
         self.assertEqual(by_frame[8]["frame_offset_to_event"], -2)
-        by_frame = {c["frame"]: c for c in self.tracks["101_switch_2_7"]["crops"]}
-        self.assertEqual(by_frame[20]["role"], "event")
-        self.assertEqual(by_frame[20]["crop_transform"], {"pad_x": 19, "pad_y": 0})
+        by_frame = {c["frame"]: c for c in self.tracks["101_switch_2_7"]["crops"]}  # switch T = first frame of h2 = 10
+        self.assertEqual(sorted(by_frame), [8, 9, 10, 11, 12])
+        self.assertEqual(by_frame[10]["role"], "event")
+        self.assertEqual(by_frame[10]["crop_transform"], {"pad_x": 19, "pad_y": 0})
 
     def test_crop_pixels_come_from_the_event_frame(self):
         crop_by_frame = {c["frame"]: c for c in self.tracks["101_swap_1_7"]["crops"]}
@@ -120,53 +126,40 @@ class CropExportTest(unittest.TestCase):
         recs = load_dataset(self.out / "problem_set", verbose=False)
         self.assertEqual(len(recs), self.meta["n_crops"])
         by_track = {r.tracklet_id: r.identity_id for r in recs}
-        self.assertEqual(by_track["101_swap_1_7"], "1")
+        self.assertEqual(by_track["101_swap_1_7"], "41")   # annotation id by IoU, not the association
         self.assertEqual(by_track["101_switch_4_12"], "101_switch_4_12")  # loader falls back to tracklet_id when identity is null
         expected = {(t["tracklet_id"], c["frame"]): c["crop_transform"]["pad_x"]
                     for t in self.meta["tracks"] for c in t["crops"]}
         self.assertEqual({(r.tracklet_id, r.frame): r.pad_x for r in recs}, expected)
 
 
-class AmbiguousAndUnknownLabelTest(unittest.TestCase):
-    """Switch with two common GT ids (item 7) and swaps with several / no GT (item 6), exported with window 1."""
+class NoAnnotationLabelTest(unittest.TestCase):
+    """No annotation file: every crop is unlabelled, the association labels are kept per track (assoc_gt_ids)."""
 
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="probex_amb_"))
         paths = H.make_fixture(cls.tmp / "fx")
-        tracking, _ = parse_tracking(H.tracking_text())
-        records, _ = build_problems(H.VID, "({7}, {1,2})\n({8}, {1,2})\n({9}, {3})\n", "10: 7-->8\n",
-                                    "10 7\n20 13\n", None, tracking)
+        tracking, _ = parse_tracking(H.tracking_text(H.SWITCH_START))
+        assoc_text = "({7}, {1,2})\n({8}, {1,2})\n({9}, {3})\n"
+        records, _ = build_problems(H.VID, assoc_text, "10: 7-->8\n", "10 7\n20 13\n", None, tracking)
         problems = number_problems(H.VID, records)
         cls.out = cls.tmp / "out" / "videos" / H.VID
-        cls.meta = export_video_crops(H.VID, paths["video"], cls.out, problems, tracking,
-                                      window=1, crop_size=224, min_box_px=32, source={})
+        cls.meta = export_video_crops(H.VID, paths["video"], cls.out, problems, tracking, window=1, crop_size=224,
+                                      min_box_px=32, source={}, assoc=parse_associations(assoc_text)[0])
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_ambiguous_switch_has_null_identity_and_is_reported(self):
-        sw = [t for t in self.meta["tracks"] if t["problem_id"] == "101_switch_1"]
-        self.assertEqual(len(sw), 2)
-        for t in sw:
-            self.assertIsNone(t["identity_id"])
-            self.assertEqual(t["label_source"], "ambiguous")
-            for c in t["crops"]:
-                self.assertIsNone(c["identity_id"])
-                self.assertEqual(c["label_source"], "ambiguous")
-        reasons = [n["reason"] for n in self.meta["identity_notes"] if n["problem_id"] == "101_switch_1"]
-        self.assertEqual(len(reasons), 2)
-        self.assertIn("[1, 2]", reasons[0])
-
-    def test_swap_with_several_or_no_gt_is_unknown(self):
-        by_pid = {t["problem_id"]: t for t in self.meta["tracks"]}
-        self.assertEqual(by_pid["101_swap_1"]["label_source"], "unknown")   # hypo 7 has GT {1, 2}
-        self.assertIsNone(by_pid["101_swap_1"]["identity_id"])
-        self.assertEqual(by_pid["101_swap_2"]["label_source"], "unknown")   # hypo 13 has no GT
-        self.assertIsNone(by_pid["101_swap_2"]["identity_id"])
-        self.assertEqual(self.meta["label_source_counts"], {"ambiguous": 6, "unknown": 6})
-        self.assertEqual(len(self.meta["identity_notes"]), 4)
+    def test_all_crops_unlabelled_and_association_kept(self):
+        self.assertTrue(all(t["identity_id"] is None and t["label_source"] == "unlabelled" for t in self.meta["tracks"]))
+        self.assertEqual(self.meta["label_source_counts"], {"unlabelled": 8})  # swap_1 3 + switch_2 (7: 3, 8: 2) + switch_1 (7: 3)
+        by_pid = {t["problem_id"]: t for t in self.meta["tracks"] if t["kind"] == "history"}
+        self.assertEqual(by_pid["101_swap_1"]["assoc_gt_ids"], [1, 2])   # hypo 7 has two GT ids: kept, not chosen
+        self.assertNotIn("101_swap_2", by_pid)  # hypo 13 starts at frame 40: no box in the window of its swap at 20
+        self.assertEqual([(n["track_id"], n["reason"], n["dropped"]) for n in self.meta["identity_notes"]],
+                         [("101_swap_2_13", "no box in window", True)])
 
 
 class PipelineTest(unittest.TestCase):
@@ -251,7 +244,7 @@ class PipelineTest(unittest.TestCase):
         cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, videos_dir=str(vids))
         s = run(load_config(cfg), cfg)
         self.assertEqual(s["videos_missing"], [])
-        self.assertEqual(s["videos"][H.VID]["n_crops"], 45)
+        self.assertEqual(s["videos"][H.VID]["n_crops"], 35)
         meta = json.loads((out / "problem_set" / "videos" / H.VID / "meta.json").read_text())
         self.assertEqual(Path(meta["source"]["video_file"]).resolve(), (vids / "sub" / f"{H.VID}.MP4").resolve())
 
@@ -321,6 +314,61 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("dry_run=True videos=1 problems=11", r.stdout)
 
 
+class SwitchFrameRuleTest(unittest.TestCase):
+    """Switch problems: K is a GT id, T = first frame of h2 in the tracking file, and crops follow T (not K)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="probex_switch_"))
+        cls.paths = H.make_fixture(cls.tmp / "fx")
+        cls.assoc = "({7}, {1})\n({8}, {2})\n"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _tracking(self, spans):
+        """spans: {hypo_id: (first_frame, last_frame)} with the fixture's boxes."""
+        lines = ["# frame id x y w h score category quality assoc [31 x: visibility x y] vx vy svx svy"]
+        for hid, (a, b) in spans.items():
+            lines += [H.prediction_line(f, hid, H.BOXES[hid]) for f in range(a, b + 1)]
+        return parse_tracking("\n".join(lines) + "\n")[0]
+
+    def _export(self, tracking, window):
+        records, _ = build_problems(H.VID, self.assoc, "30: 7-->8\n", None, None, tracking)
+        problems = number_problems(H.VID, records)
+        out = self.tmp / f"out_{window}_{len(records)}"
+        meta = export_video_crops(H.VID, self.paths["video"], out, problems, tracking, window=window, crop_size=224,
+                                  min_box_px=32, source={}, assoc=parse_associations(self.assoc)[0])
+        return problems, meta
+
+    def test_h1_ends_h2_starts_later_T_is_first_frame_of_h2_and_crops_follow(self):
+        tracking = self._tracking({7: (0, 22), 8: (25, 59)})   # h1 ends at 22, h2 starts at 25
+        problems, meta = self._export(tracking, window=5)
+        (sw,) = [p for p in problems if p["type"] == "switch"]
+        self.assertEqual((sw["problem_id"], sw["frame"], sw["hypo_ids"], sw["gt_ids"]), ("101_switch_1", 25, [7, 8], [30]))
+        self.assertNotIn("note", sw)
+        self.assertEqual([b["hypo_id"] for b in sw["boxes"]], [8])   # h1 has no box at T, h2 does
+        tracks = {t["tracklet_id"]: t for t in meta["tracks"]}
+        h1 = tracks["101_switch_1_7"]
+        self.assertEqual([c["frame"] for c in h1["crops"]], [20, 21, 22])    # window 20..30, h1 has boxes only up to 22
+        self.assertEqual(h1["crops"][-1]["frame_offset_to_event"], -3)
+        self.assertTrue(all(c["frame"] <= 25 for c in h1["crops"]))
+        h2 = tracks["101_switch_1_8"]
+        self.assertEqual([c["frame"] for c in h2["crops"]], [25, 26, 27, 28, 29, 30])
+        self.assertEqual(next(c for c in h2["crops"] if c["frame"] == 25)["role"], "event")
+        self.assertEqual(next(c for c in h2["crops"] if c["frame"] == 25)["frame_offset_to_event"], 0)
+
+    def test_switch_whose_h2_has_no_box_is_kept_with_note_and_no_crops(self):
+        tracking = self._tracking({7: (0, 59)})                # hypo 8 never appears
+        problems, meta = self._export(tracking, window=5)
+        (sw,) = [p for p in problems if p["type"] == "switch"]
+        self.assertEqual((sw["problem_id"], sw["frame"], sw["hypo_ids"], sw["gt_ids"]), ("101_switch_1", None, [7, 8], [30]))
+        self.assertEqual(sw["note"], "switch hypo 8 has no box")
+        self.assertEqual(sw["boxes"], [])
+        self.assertFalse(any(t["problem_id"] == "101_switch_1" for t in meta["tracks"]))
+
+
 class TrackingLayoutTest(unittest.TestCase):
     """Flat <tracking_dir>/<id>.txt and <tracking_dir>/<folder>/<id>.txt, timing files, duplicates, gap summaries."""
 
@@ -331,7 +379,7 @@ class TrackingLayoutTest(unittest.TestCase):
         self.algo = self.paths["algo_root"]
         self.flat = self.tmp / "flat"
         self.flat.mkdir()
-        (self.flat / f"{H.VID}.txt").write_text(H.tracking_text(), encoding="utf-8")
+        (self.flat / f"{H.VID}.txt").write_text(H.tracking_text(H.SWITCH_START), encoding="utf-8")
 
     def _cfg(self, tracking_dir: Path, out: Path, **extra) -> Path:
         return H.write_config(self.tmp / "cfg.yaml", self.paths, out, tracking_dir=str(tracking_dir),

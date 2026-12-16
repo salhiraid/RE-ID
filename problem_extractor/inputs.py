@@ -10,8 +10,9 @@ import yaml
 EVAL_KINDS = ("list_associations", "significant_switchs", "swaps", "track")
 VIDEO_EXTS = ("mp4", "avi", "mov")
 REQUIRED_KEYS = ["eval_all", "out_dir"]
-DEFAULTS = {"csv": None, "videos_dir": None, "window_frames": 30, "crop_size": 224, "min_box_px": 32,
-            "video_ids": None, "overwrite": False, "frame_base": 0, "algo_root": None, "tracking_dir": None}
+DEFAULTS = {"csv": None, "videos_dir": None, "window_frames": None, "crop_size": 224, "min_box_px": 32,
+            "video_ids": None, "overwrite": False, "frame_base": 0, "algo_root": None, "tracking_dir": None,
+            "dataset_version": 2, "candidates": True, "min_track_crops": 2, "annotation_dir": None}
 
 
 def load_config(path: Path, dry_run: bool = False) -> dict:
@@ -24,10 +25,17 @@ def load_config(path: Path, dry_run: bool = False) -> dict:
     cfg["dry_run"] = dry_run
     if not cfg["tracking_dir"] and not cfg["algo_root"]:
         raise SystemExit(f"{path}: give tracking_dir (tracking folder) or algo_root (tracking_all is read below it)")
-    if int(cfg["window_frames"]) < 0:
-        raise SystemExit("window_frames must be >= 0")
     if int(cfg["crop_size"]) != 224:
         raise SystemExit("crop_size must be 224 (the kit loader checks 224x224 crops)")
+    if int(cfg["dataset_version"]) not in (1, 2):
+        raise SystemExit("dataset_version must be 1 (old problem_set, no candidates) or 2 (problem_set_v2)")
+    cfg["dataset_version"] = int(cfg["dataset_version"])
+    if cfg["window_frames"] is None:  # v1 default 30, v2 default 60
+        cfg["window_frames"] = 30 if cfg["dataset_version"] == 1 else 60
+    if int(cfg["window_frames"]) < 0:
+        raise SystemExit("window_frames must be >= 0")
+    if int(cfg["min_track_crops"]) < 1:
+        raise SystemExit("min_track_crops must be >= 1")
     if int(cfg["frame_base"]) not in (0, 1):
         raise SystemExit("frame_base must be 0 or 1")
     cfg["frame_base"] = int(cfg["frame_base"])

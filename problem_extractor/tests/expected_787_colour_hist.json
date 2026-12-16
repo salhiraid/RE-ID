@@ -1,0 +1,32 @@
+{
+ "command": "python -m problem_extractor.reid_problem --dataset /tmp/pe_full_out/problem_set_v2 --encoder /tmp/pe_dummy/dummy_hist.py:encode --out <dir> --device cpu",
+ "encoder": "colour_hist 4x4x4 BGR (64-d), dummy, /tmp/pe_dummy/dummy_hist.py",
+ "preprocessing": "letterbox",
+ "n_history_tracks": 28,
+ "skipped_scope": {
+  "no history crop at or before T": 2,
+  "no identity on history crops at or before T": 0
+ },
+ "n_queries": 26,
+ "n_valid": 1,
+ "skipped_no_positive": 25,
+ "top1": {
+  "mean_ungated": 1.0,
+  "mean_gated": 1.0,
+  "max_ungated": 1.0,
+  "max_gated": 1.0
+ },
+ "top3": {
+  "mean_ungated": 1.0,
+  "mean_gated": 1.0,
+  "max_ungated": 1.0,
+  "max_gated": 1.0
+ },
+ "pairs": {
+  "n_pos": 8,
+  "n_neg": 549,
+  "n_excluded": 0,
+  "auc": 0.9933970856102003,
+  "tar_at_far_1pct_tar": 0.875
+ }
+}

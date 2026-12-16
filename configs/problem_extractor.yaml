@@ -6,7 +6,11 @@ tracking_dir: null                       # optional: tracking folder used direct
 videos_dir: /path/to/videos              # folder with the mp4/avi/mov files, found by id: <videos_dir>/<video_id>.<ext> (or one subfolder down); null = no crops
 frame_base: 0                            # 0 = eval and tracking frames are 0-based (default, open point); 1 = both shifted by -1
 out_dir: /path/to/problem_out            # never inside the git repo
-window_frames: 30                        # +- frames around each swap/switch event for crops
+dataset_version: 2                       # 2 = problem_set_v2 (history window, candidates, keypoints, lost flags); 1 = old problem_set
+window_frames: 60                        # +- frames around each swap/switch event for crops (history window)
+candidates: true                         # v2 only: one crop per other track with a box at the event frame
+annotation_dir: /path/to/annotation     # CVAT XML per video: <annotation_dir>/<video_id>.xml. Crop labels = IoU >= 0.5 match; null = all unlabelled
+min_track_crops: 2                       # v2 only: history tracks with fewer crops are dropped (identity_notes)
 crop_size: 224                           # must stay 224 (kit loader)
 min_box_px: 32                           # crops with width or height below this are rejected (too_small)
 video_ids: null                          # optional explicit list of video ids (filter); null = every id with a tracking prediction

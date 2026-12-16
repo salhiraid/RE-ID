@@ -7,7 +7,7 @@ from problem_extractor.inputs import (eval_ids, find_eval_files, find_tracking_f
                                       tracking_index, video_index)
 from problem_extractor.parsers import (parse_associations, parse_switches, parse_swaps, parse_track_summary,
                                        parse_tracking)
-from problem_extractor.problems import gt_of_switch
+from problem_extractor.problems import switch_check
 
 
 class AssociationsTest(unittest.TestCase):
@@ -26,15 +26,13 @@ class SwitchesTest(unittest.TestCase):
         self.assertEqual(events, [(10, 7, 8), (20, 3, 4)])
         self.assertEqual(bad, 1)
 
-    def test_gt_inference_rule(self):
-        h2g = {1: {10}, 2: {10}, 3: {11}, 4: {12}, 5: {13, 14}, 6: set(), 7: {20}}
-        self.assertEqual(gt_of_switch(1, 2, h2g), [10])        # common GT
-        self.assertEqual(gt_of_switch(3, 4, h2g), [11])        # no common GT: unique GT of h1
-        self.assertEqual(gt_of_switch(6, 7, h2g), [20])        # h1 has no GT: unique GT of h2
-        self.assertEqual(gt_of_switch(5, 6, h2g), [])          # h1 has two GTs, h2 none: unknown
-        self.assertEqual(gt_of_switch(8, 9, h2g), [])          # unknown on both sides
-        self.assertEqual(gt_of_switch(7, 5, h2g), [20])        # h1 unique 20 (h2 has two): h1 rule
-        self.assertEqual(gt_of_switch(3, 7, {3: {11}, 7: {11, 12}}), [11])  # common GT
+    def test_switch_check_logs_gt_of_both_hypos_and_whether_K_is_among_them(self):
+        h2g = {1: {10}, 2: {11, 12}, 3: set()}
+        ok = switch_check(10, 1, 2, h2g)
+        self.assertEqual((ok["gt_h1"], ok["gt_h2"], ok["mismatch"]), ([10], [11, 12], False))
+        self.assertTrue(switch_check(13, 1, 2, h2g)["mismatch"])      # K=13 is neither hypo's GT
+        self.assertFalse(switch_check(12, 1, 2, h2g)["mismatch"])     # K among h2's GTs is enough
+        self.assertTrue(switch_check(10, 3, 4, h2g)["mismatch"])      # no GT on either side
 
 
 class SwapsTest(unittest.TestCase):
@@ -77,7 +75,7 @@ EXACT_LINE = "0 7 100 100 50 60 0.9 car 1 2 [31 x: visibility 100 100] 1.5 -2.0 
 class TrackingTest(unittest.TestCase):
     def test_exact_line_shape(self):
         boxes, bad = parse_tracking(EXACT_LINE + "\n")
-        self.assertEqual(bad, 0)
+        self.assertEqual(bad, 1)                   # 22 columns, not 107: box kept, counted bad
         p = boxes[7][0]
         self.assertEqual((p.x, p.y, p.w, p.h), (100.0, 100.0, 50.0, 60.0))
         self.assertEqual(p.score, 0.9)
@@ -90,7 +88,7 @@ class TrackingTest(unittest.TestCase):
     def test_extra_tokens_ignored_whatever_their_number(self):
         for extra in ("", " 1", " [31 x: visibility 100 100]", " [31 x: visibility 100 100] 1.5 -2.0 0.1 0.2 junk 9 9 9"):
             boxes, bad = parse_tracking(f"0 7 100 100 50 60 0.9 car 1 2{extra}\n")
-            self.assertEqual(bad, 0, extra)
+            self.assertEqual(bad, 1, extra)        # not 107 columns: counted bad, box kept
             p = boxes[7][0]
             self.assertEqual((p.x, p.y, p.w, p.h, p.score, p.category), (100.0, 100.0, 50.0, 60.0, 0.9, "car"), extra)
 
@@ -100,13 +98,13 @@ class TrackingTest(unittest.TestCase):
         boxes, bad = parse_tracking(text)
         self.assertEqual(boxes[7][0].x, 100.0)     # the first frame-0 line wins
         self.assertEqual(boxes[7][1].x, 11.0)
-        self.assertEqual(bad, 3)                   # 7 columns, non-numeric score, short line
+        self.assertEqual(bad, 6)                   # EXACT_LINE and two 10-column lines (not 107), 7 columns, non-numeric score, short line
 
     def test_frame_base_one_shifts_to_zero_based(self):
         boxes, bad = parse_tracking("1 7 1 2 3 4 0.9 car 1 2\n2 7 5 6 3 4 0.9 car 1 2\n", frame_base=1)
         self.assertEqual(sorted(boxes[7]), [0, 1])
         self.assertEqual(boxes[7][1].x, 5.0)
-        self.assertEqual(bad, 0)
+        self.assertEqual(bad, 2)                   # both lines have 10 columns, not 107
         _, bad = parse_tracking("0 7 1 2 3 4 0.9 car 1 2\n", frame_base=1)
         self.assertEqual(bad, 1)                   # frame -1 after the shift
 

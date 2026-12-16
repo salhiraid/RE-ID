@@ -13,10 +13,11 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .annotations import load_annotations
 from .crops import export_video_crops, reset_video_dir
 from .inputs import (EVAL_KINDS, eval_folder, eval_ids, eval_kind_counts, find_eval_files, find_video, read_csv_ids,
                      scan_tracking, tracking_folder, video_index)
-from .parsers import parse_tracking, read_text
+from .parsers import parse_associations, parse_tracking, read_text
 from .problems import TYPE_ORDER, build_problems, number_problems
 
 log = logging.getLogger("problem_extractor")
@@ -89,7 +90,8 @@ def run(cfg: dict, config_path: Path) -> dict:
                          f"({len(ids_duplicate)} duplicate), none selected by csv/video_ids, or all duplicate")
 
     prob_root = out / "problems"
-    set_root = out / "problem_set" / "videos"
+    v2 = cfg["dataset_version"] == 2
+    set_root = out / ("problem_set_v2" if v2 else "problem_set") / "videos"
     if not cfg["overwrite"] and not cfg["dry_run"]:
         # problems.json is regenerated deterministically on every run, so only the crop dataset is protected
         existing = [str(set_root / vid / "meta.json") for vid in ids_processed
@@ -122,8 +124,8 @@ def run(cfg: dict, config_path: Path) -> dict:
         videos[vid] = vs
         tracking, bad_tr = parse_tracking(read_text(tf) or "", cfg["frame_base"])
         if bad_tr:
-            vs["warnings"].append(f"tracking: {bad_tr} bad lines skipped")
-            log.warning("%s: %d bad tracking lines skipped", vid, bad_tr)
+            vs["warnings"].append(f"tracking: {bad_tr} bad lines (malformed, or not 107 columns: box kept, no keypoints)")
+            log.warning("%s: %d bad tracking lines (malformed, or not 107 columns)", vid, bad_tr)
 
         files = find_eval_files(edir, vid)
         texts = {}
@@ -139,10 +141,12 @@ def run(cfg: dict, config_path: Path) -> dict:
             vs["errors"].append(f"parse: {exc}")
             continue
         vs["bad_lines"] = info["bad_lines"]
+        vs["switch_mismatches"] = info.get("switch_mismatches", [])
         vs["warnings"].extend(info["warnings"])
         for w in info["warnings"]:
             log.warning("%s: %s", vid, w)
         problems = number_problems(vid, records)
+        vs["switch_no_box"] = sum(1 for p in problems if p["type"] == "switch" and p["frame"] is None)
         counts = {t: 0 for t in TYPE_ORDER}
         for p in problems:
             counts[p["type"]] += 1
@@ -181,9 +185,18 @@ def run(cfg: dict, config_path: Path) -> dict:
             reset_video_dir(video_out)
         src = {"tracking_file": vs["tracking_file"], "video_file": str(vfile),
                "eval_files": vs["eval_files"]}
+        assoc = parse_associations(texts["list_associations"] or "")[0]
+        ann_path = Path(cfg["annotation_dir"]) / f"{vid}.xml" if cfg.get("annotation_dir") else None
+        anns = load_annotations(ann_path) if ann_path else None
+        if anns is None:
+            log.warning("%s: no annotation file (annotation_dir %s); all crops are unlabelled", vid, cfg.get("annotation_dir"))
+        src["annotation_file"] = str(ann_path) if anns is not None else None
         try:
             meta = export_video_crops(vid, vfile, video_out, problems, tracking,
-                                      int(cfg["window_frames"]), int(cfg["crop_size"]), int(cfg["min_box_px"]), src)
+                                      int(cfg["window_frames"]), int(cfg["crop_size"]), int(cfg["min_box_px"]), src,
+                                      candidates=v2 and bool(cfg["candidates"]),
+                                      min_track_crops=int(cfg["min_track_crops"]) if v2 else 1, assoc=assoc,
+                                      mode="predictions_v2" if v2 else "predictions", annotations=anns)
         except RuntimeError as exc:
             log.error("%s: crop export failed: %s", vid, exc)
             vs["errors"].append(f"crops: {exc}")
@@ -216,6 +229,8 @@ def run(cfg: dict, config_path: Path) -> dict:
         "ids_processed": ids_processed, "ids_duplicate_prediction": ids_duplicate,
         "ids_eval_without_prediction": ids_eval_without_prediction,
         "ids_without_eval": ids_without_eval, "eval_kinds_unused": eval_unused,
+        "switch_problems_no_box": sum(v.get("switch_no_box", 0) for v in videos.values()),
+        "switch_gt_mismatches": [{"video_id": vid, **m} for vid, v in videos.items() for m in v.get("switch_mismatches", [])],
         "videos_missing": videos_missing, "videos": videos,
     }
     with open(prob_root / "summary.json", "w", encoding="utf-8") as f:

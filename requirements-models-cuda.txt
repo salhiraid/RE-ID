@@ -1,0 +1,28 @@
+# Environment for the encoders (TransReID, CLIP-ReID, OSNet) on a CUDA machine, and the problem re-ID inference.
+# Adapted from requirements-models.txt (which is CPU torch 2.9.1). Versions match the machine that ran `pip freeze` for this env:
+#   torch 2.14.1 with CUDA 13.0 wheels, torchvision 0.29.1 (the pairing listed for torch 2.14.1 on the cu130 index).
+# Install in its own venv:
+#   python3 -m venv venv310 && . venv310/bin/activate
+#   pip install -r requirements-models-cuda.txt
+# Check the CUDA build afterwards:
+#   python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.cuda.is_available())"
+
+--extra-index-url https://download.pytorch.org/whl/cu130
+
+torch==2.14.1              # CUDA 13.0 build (from the cu130 index above)
+torchvision==0.29.1        # must match torch
+numpy>=1.24                # tested 2.2.6
+pandas>=2.0                # eval kit and problem extractor, tested 2.3.3
+matplotlib>=3.8            # eval kit plots, tested 3.10.9
+pyyaml>=6.0                # configs, tested 6.0.4
+pillow>=10.0               # tested 12.3.0
+opencv-python-headless>=4.8  # crops and video, tested 5.1.0.95
+timm==1.0.32               # TransReID ViT backbone and CLIP-ReID (timm.models.layers warning is expected)
+yacs==0.1.8                # official TransReID and CLIP-ReID config system
+torchreid==0.2.5           # OSNet (torchreid model zoo weights)
+tensorboard>=2.10          # imported by torchreid
+ftfy>=6.0                  # CLIP tokenizer utilities used by CLIP-ReID
+regex>=2024.0              # CLIP tokenizer
+scikit-image>=0.20         # official repos
+tqdm>=4.60                 # official repos
+gdown>=5.0                 # download checkpoints from Google Drive (optional)

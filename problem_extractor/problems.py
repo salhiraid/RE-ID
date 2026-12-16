@@ -1,6 +1,6 @@
 """Problem list per video (spec: docs/PROBLEM_PIPELINE.md section 2).
 
-A problem is one of: swap, switch (event frame), miss_cov / miss_init / miss_ss (one per missed GT id),
+A problem is one of: swap, switch (event frame = first frame of h2, see docs/PROBLEM_REID_V2.md section 6 item 0), miss_cov / miss_init / miss_ss (one per missed GT id),
 precision (one per false hypothesis id). Problems are built from the parsed eval outputs and the tracking file.
 """
 from __future__ import annotations
@@ -13,17 +13,12 @@ TYPE_ORDER = ["swap", "switch", "miss_cov", "miss_init", "miss_ss", "precision"]
 TrackBoxes = Dict[int, Dict[int, Pred]]
 
 
-def gt_of_switch(h1: int, h2: int, h2g: Dict[int, Set[int]]) -> List[int]:
-    """GT of a switch: GT ids common to h1 and h2; else the unique GT of h1; else of h2; else [] (unknown)."""
-    g1, g2 = h2g.get(h1, set()), h2g.get(h2, set())
-    common = g1 & g2
-    if common:
-        return sorted(common)
-    if len(g1) == 1:
-        return sorted(g1)
-    if len(g2) == 1:
-        return sorted(g2)
-    return []
+def switch_check(k_gt: int, h1: int, h2: int, h2g: Dict[int, Set[int]]) -> dict:
+    """Log record for one switch: the GT ids of h1 and h2 from list_associations, and whether the switch's K is among them.
+    Logged only; neither the frame nor the labels change because of it."""
+    g1, g2 = sorted(h2g.get(h1, set())), sorted(h2g.get(h2, set()))
+    return {"switch_gt": k_gt, "h1": h1, "gt_h1": g1, "h2": h2, "gt_h2": g2,
+            "mismatch": k_gt not in g1 and k_gt not in g2}
 
 
 def _box_entry(hypo: int, frame: int, track: TrackBoxes, which: Optional[str] = None) -> Optional[dict]:
@@ -71,19 +66,23 @@ def build_problems(video_id: str, assoc_text: Optional[str], switch_text: Option
     if switch_text is not None:
         events, bad = parse_switches(switch_text)
         info["bad_lines"]["significant_switchs"] = bad
+        info["switch_mismatches"] = []
         seen = set()
-        for k, h1, h2 in events:
-            k -= frame_base
-            if k < 0:
-                info["warnings"].append(f"switch at frame {k + frame_base} dropped (frame before 0 with frame_base={frame_base})")
+        for k_gt, h1, h2 in events:  # K is a ground-truth id (annotation numbering), not a frame: never shifted
+            if (k_gt, h1, h2) in seen:
                 continue
-            gt = gt_of_switch(h1, h2, h2g)
-            key = (k, tuple(gt), h1, h2)
-            if key in seen:
-                continue
-            seen.add(key)
-            records.append({"type": "switch", "frame": k, "hypo_ids": [h1, h2], "gt_ids": gt,
-                            "boxes": boxes_at_event([h1, h2], k, tracking)})
+            seen.add((k_gt, h1, h2))
+            starts = sorted(tracking.get(h2, {}))  # the tracker starts h2 at the event: T = its first frame
+            frame = starts[0] if starts else None
+            rec = {"type": "switch", "frame": frame, "hypo_ids": [h1, h2], "gt_ids": [k_gt],
+                   "boxes": boxes_at_event([h1, h2], frame, tracking) if frame is not None else []}
+            if frame is None:
+                rec["note"] = f"switch hypo {h2} has no box"
+            check = switch_check(k_gt, h1, h2, h2g)
+            check["frame"] = frame
+            if check["mismatch"]:
+                info["switch_mismatches"].append(check)
+            records.append(rec)
 
     if swap_text is not None:
         for frame, h in parse_swaps(swap_text):
@@ -120,6 +119,9 @@ def number_problems(video_id: str, records: List[dict]) -> List[dict]:
     out, counters = [], {t: 0 for t in TYPE_ORDER}
     for r in sorted(records, key=key):
         counters[r["type"]] += 1
-        out.append({"problem_id": f"{video_id}_{r['type']}_{counters[r['type']]}", "type": r["type"],
-                    "frame": r["frame"], "hypo_ids": r["hypo_ids"], "gt_ids": r["gt_ids"], "boxes": r["boxes"]})
+        item = {"problem_id": f"{video_id}_{r['type']}_{counters[r['type']]}", "type": r["type"],
+                "frame": r["frame"], "hypo_ids": r["hypo_ids"], "gt_ids": r["gt_ids"], "boxes": r["boxes"]}
+        if "note" in r:
+            item["note"] = r["note"]
+        out.append(item)
     return out
