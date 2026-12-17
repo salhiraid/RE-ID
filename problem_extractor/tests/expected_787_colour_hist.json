@@ -11,22 +11,22 @@
  "n_valid": 1,
  "skipped_no_positive": 25,
  "top1": {
-  "mean_ungated": 1.0,
+  "mean_ungated": 0.0,
   "mean_gated": 1.0,
-  "max_ungated": 1.0,
+  "max_ungated": 0.0,
   "max_gated": 1.0
  },
  "top3": {
-  "mean_ungated": 1.0,
+  "mean_ungated": 0.0,
   "mean_gated": 1.0,
-  "max_ungated": 1.0,
+  "max_ungated": 0.0,
   "max_gated": 1.0
  },
  "pairs": {
   "n_pos": 8,
-  "n_neg": 549,
+  "n_neg": 508,
   "n_excluded": 0,
-  "auc": 0.9933970856102003,
-  "tar_at_far_1pct_tar": 0.875
+  "auc": 0.6584645669291339,
+  "tar_at_far_1pct_tar": 0.0
  }
 }

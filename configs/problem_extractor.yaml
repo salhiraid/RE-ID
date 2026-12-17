@@ -15,3 +15,5 @@ crop_size: 224                           # must stay 224 (kit loader)
 min_box_px: 32                           # crops with width or height below this are rejected (too_small)
 video_ids: null                          # optional explicit list of video ids (filter); null = every id with a tracking prediction
 overwrite: false                         # refuse to overwrite existing problems.json / meta.json
+calibration_dir: /path/to/calibration    # track dataset only (problem_extractor.track_dataset): MESTA XML per video <calibration_dir>/<video_id>.xml; missing = no positions
+ground_convention: snippet               # track dataset only: snippet (verge x+w/4, central x+3w/4; default) | alternative (alternative_fractions)

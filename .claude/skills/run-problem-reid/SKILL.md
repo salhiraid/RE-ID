@@ -13,7 +13,7 @@ Specification: `docs/PROBLEM_REID_V2.md`. Background: `docs/PROBLEM_PIPELINE.md`
 ```bash
 .venv/bin/python -m unittest discover -s problem_extractor/tests -t .
 ```
-Expected last line: `OK` (104 tests when this was written; the 787
+Expected last line: `OK` (113 tests when this was written; the 787
 expectation test runs only when `/tmp/pe_full_out` exists and is skipped otherwise).
 
 ## 2. Build the problem set
@@ -90,7 +90,8 @@ Verified on the example with a stand-in encoder (a 4x4x4 colour histogram, for t
 .venv/bin/python -m problem_extractor.reid_problem --dataset /tmp/pe_full_out/problem_set_v2 \
   --encoder /tmp/pe_dummy/dummy_hist.py:encode --out /tmp/pe_reid_787 --device cpu
 ```
-Last line: `queries=26 scored=1 top1_mean_ungated=1.0 top1_mean_gated=1.0 pair_auc=0.9933970856102003`.
+Last line: `queries=26 scored=1 top1_mean_ungated=0.0 top1_mean_gated=1.0 pair_auc=0.6584645669291339`
+(stand-in encoder re-created after the scratch wipe; the numbers are for the pipeline check only).
 
 ## Definitions used by the evaluation (fixed by the user)
 
@@ -112,7 +113,7 @@ Last line: `queries=26 scored=1 top1_mean_ungated=1.0 top1_mean_gated=1.0 pair_a
 ## Gotchas
 
 - **The example has no real video.** The 787 crops come from a synthetic video
-  (`/tmp/pe_test/videos/787.mp4`, grey, drawn boxes; this machine only). Re-create it with the same size (2048x1536)
+  (`/tmp/pe_test/videos/787.mp4`, grey, drawn boxes; this machine only). Re-create it with the same size (1920x1080, the real 787 frame size)
   or point `videos_dir` at the real videos.
 - **The example cannot measure re-ID accuracy.** Only 1 of 26 queries has a same-identity
   candidate on 787. Use a real dataset with reappearing vehicles before reading the metrics.

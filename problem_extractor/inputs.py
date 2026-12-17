@@ -12,7 +12,8 @@ VIDEO_EXTS = ("mp4", "avi", "mov")
 REQUIRED_KEYS = ["eval_all", "out_dir"]
 DEFAULTS = {"csv": None, "videos_dir": None, "window_frames": None, "crop_size": 224, "min_box_px": 32,
             "video_ids": None, "overwrite": False, "frame_base": 0, "algo_root": None, "tracking_dir": None,
-            "dataset_version": 2, "candidates": True, "min_track_crops": 2, "annotation_dir": None}
+            "dataset_version": 2, "candidates": True, "min_track_crops": 2, "annotation_dir": None,
+            "calibration_dir": None}
 
 
 def load_config(path: Path, dry_run: bool = False) -> dict:
