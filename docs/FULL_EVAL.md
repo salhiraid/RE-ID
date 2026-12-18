@@ -1,7 +1,8 @@
 # Full-dataset evaluation with the eval kit, plus swap/switch event evaluation
 
-**Status:** v0.3 contract (written before the code). Scope: `problem_extractor/track_dataset.py` (events in the metadata),
-`problem_extractor/event_eval.py` (event evaluation from templates), `problem_extractor/full_eval.py` (one command).
+**Status:** v0.5 contract. Scope: `problem_extractor/track_dataset.py` (events in the metadata),
+`problem_extractor/event_eval.py` (event evaluation from templates), `problem_extractor/temporal_eval.py` (lag evaluation, section 4b),
+`problem_extractor/full_eval.py` (one command).
 Builds on `docs/PROBLEM_REID_V2.md` (formats, labels, switch rule) and `reid_eval_kit/` (templates, split, evaluation).
 
 ## 1. Goal
@@ -20,7 +21,8 @@ Nothing is encoded twice: the problem crops of `problem_set_v2` are not needed f
 
 ```
 python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <name> --work <dir> \
-    [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40]
+    [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
+    [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20]
 ```
 
 Steps, in order. A step whose output exists is skipped (a message says so); nothing is ever deleted or overwritten.
@@ -33,8 +35,9 @@ Steps, in order. A step whose output exists is skipped (a message says so); noth
 | `templates` | kit `export_templates` | `<work>/templates/<model>__<preproc>/` |
 | `eval` | kit `run_all` (all default variants, per-subset reports, match sheets) | `<work>/results/` |
 | `events` | `event_eval` | `<work>/events/<model>__<preproc>/` |
+| `temporal` | `temporal_eval` (section 4b); its distance gate uses `--gate-road-m` / `--gate-road-speed-mps`; `--max-lag`, `--t-step`, `--d-bins` are passed through | `<work>/temporal/<model>__<preproc>/` |
 
-`--steps` selects a subset (default: all). The config is the existing `configs/problem_extractor.yaml` plus the keys of section 3.
+`--steps` selects a subset (default: all). A finished `events` or `temporal` folder is skipped only when its `config.yaml` has the same options (gates; `max_lag`, `t_step`, `d_bin_edges`, gate); otherwise the step stops with an (old, new) message (use a new `--work` or the standalone script). The config is the existing `configs/problem_extractor.yaml` plus the keys of section 3.
 `--device` sets `REID_DEVICE` (the encoders read it) and is passed to the kit evaluation.
 
 Split rule (video separation): let E = eligible videos (kit criteria). `n_val = min(max(1, round(val_frac * E)), E - 1)` (the test set is never empty; the kit keeps whole sites together, so validation can overshoot), `n_test = E - n_val`
@@ -133,6 +136,61 @@ Outputs in `--out`: `report.md` (definitions, tables, the list of videos skipped
 one row per query = the history crops (at most 6, evenly spaced up to T, each with its frame offset and label) then the top
 `--topk` gallery crops (cosine, label, positive / negative flag, gate status), and `sheets/<video_id>/index.md` listing the
 problems. Drawing helpers of `reid_eval_kit/reid_eval/matches.py` may be reused if their signatures fit.
+
+## 4b. Temporal (lag) evaluation (`temporal_eval.py`, v0.4)
+
+The kit's per-video evaluation pools every crop of a video. This one asks the tracking question: *can the crop of a track at
+frame T-k be matched to the crops at frame T?*, for every frame T and every lag k = 1..N (N = 60), using the templates of
+**all** crops (validation and test videos, reported per set and in total).
+
+```
+python -m problem_extractor.temporal_eval --dataset <out_dir>/track_set --templates <work>/templates/<model>__<preproc> --out <dir>
+    [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--gate-m 3] [--gate-speed-mps 40] [--no-plots]
+```
+`full_eval` has a step `temporal` (after `events`; output `<work>/temporal/<model>__<preproc>/`; `--max-lag`, `--t-step`, `--d-bins` are options of `full_eval` too, and with `--gate-road-m` / `--gate-road-speed-mps` as `--gate-m` / `--gate-speed-mps` they are compared with the existing `config.yaml` on a rerun).
+
+- **Query** = one crop of one hypothesis (tracker track) at frame T-k (every crop at that frame is a query; "object" = the
+  hypothesis at that frame). **Gallery** = all crops at frame T of the same video. One (T, k) pair gives one query-gallery block.
+  `--t-step s` uses every s-th frame T (default 1 = every frame). Videos are processed one at a time (memory), pairs accumulated
+  as compact arrays per (lag, d-bin) cell.
+- **Identity** = the per-crop `identity_id` (not the track identity, so swapped tracks are right); null on either side excludes
+  the pair. Positive = same non-null identity, negative = different non-null identity.
+- **d** = Euclidean distance in metres between the `position_road_m` of the query crop and of the gallery crop (the 3D ground
+  position on the road plane; `unknown` when either position is not reliable). Bins: `<1`, `1-2`, `2-5`, `5-10`, `10-20`,
+  `>=20` m, `unknown` (`--d-bins` gives the edges).
+- **Scopes** (both in every table): `all` = every gallery crop; `cross_track` = gallery crops whose hypothesis differs from the
+  query's (the tracker's own continuation is removed: the re-link situation, where re-ID can help a tracker). The pairs of the
+  same hypothesis are the `own_track` pairs; counts of both are reported.
+- **Score** = cosine of the templates (L2 normalised); no query-set pooling.
+- **Metrics**, each with its n (positives / negatives / scored queries), for: every lag (1..N), every d-bin, and every (lag, d-bin) cell:
+  - pair AUC and TAR at FAR 1 % (TAR only with >= 100 negatives, else n/a). **Implemented from score histograms** (2000 bins on
+    [-1, 1], resolution 0.001; one histogram per scope, class, lag and d-bin, exactly mergeable over videos and sets, memory
+    independent of the number of pairs). A positive and a negative in the same bin count 1/2 (a tie), so the AUC differs from
+    the exact `exact_auc` by at most about 0.0003 in the audit; TAR uses the bin edge (its FAR is at most 1 %). Top-1 is exact;
+  - positive rate = positives / (positives + negatives) in the cell (shows how often a same-vehicle pair is at that d and lag);
+  - query top-1 (a query is scored when the gallery has a candidate with its identity; top-1 = the best-scoring candidate has the
+    query's identity), without gate and with the **distance gate**: candidates restricted to `d <= gate_m + gate_speed_mps * k / fps`
+    (`fps` = `crop_params.effective_fps`, 30 if missing; unknown d = not gated). Defaults 3 m, 40 m/s (untuned, as the road gate
+    of the events). **Miss rule**: a scored query is a miss with the gate when all candidates are removed or all its positives are
+    removed; with only some positives removed it can still be a hit. `n` (scored queries) is the same with and without the gate;
+    ties in the cosine go to the lowest hypothesis id. The report counts, per lag, the scored queries whose positives were **all**
+    gated out and those with only **some** gated out. The gated top-1 is a diagnostic, **not the headline**: the headline is the
+    ungated cross_track AUC / top-1 (the `full_eval` headline line gives them, with the gated top-1 in brackets). Top-1 is given
+    per lag and overall, not per d-bin;
+  - **speed diagnostic** per video: the median own-track speed in m/s (median over consecutive crops of one hypothesis with
+    reliable positions of `d / frame gap * fps`), the fps used and where it came from (`crop_params.effective_fps` or the 30 default),
+    and a warning line (also on stderr) when the median is above `--gate-speed-mps` (the gate is tighter than the vehicles
+    move: check the video fps). In `metrics.json`: `videos[].median_speed_mps`, `speed_n`, `fps`, `fps_source`, `speed_warning`.
+- **Outputs** in `--out`: `report.md` (definitions, the lag table at lags 1 2 5 10 20 30 45 60 for scopes all and cross_track, the
+  d-bin table, the gate diagnostic, the speed / fps table, the totals per set, counts, skipped videos), `per_lag.csv`, `per_dbin.csv`, `per_cell.csv` (lag x d-bin),
+  `per_set.csv` (overall numbers per split set and scope), `per_video.csv`, `metrics.json`, `config.yaml`, and unless `--no-plots`, in `plots/`: AUC vs lag and top-1 vs lag (curves for
+  none / distance gate, both scopes; dotted lines on a log right axis give the n behind each point; a scope with no lag of >= 20
+  positives and negatives is not drawn and the plot says so), positive rate vs d per lag group (n at each point; log axis for
+  cross_track, zero rates not drawn and said so), a lag x d-bin heatmap of AUC (cells with fewer than 20
+  positives or negatives masked and said so), score distributions (positive vs negative) per d-bin; the same per video in
+  `plots/per_video/<video>.png`.
+- Reading note: d is a physical constraint, so small d and small lag are easy and hard negatives are the other vehicles
+  close by; a cell with few positives says nothing about re-ID. The headline for re-linking is `cross_track`.
 
 ## 5. Tests and checks
 

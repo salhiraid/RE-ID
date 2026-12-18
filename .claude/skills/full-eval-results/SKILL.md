@@ -1,0 +1,49 @@
+---
+name: full-eval-results
+description: Find and read the results of the full-dataset evaluation (kit reports per video, model comparison, event report, temporal (lag) report, CSVs, per-problem sheets) and interpret the numbers. Use when asked where the results are, how to read the report, what the metrics mean, or to look at the sheets or per-video reports.
+---
+
+# Full evaluation: where the results are and how to read them
+
+`<work>` = the `--work` folder, `<m>` = `<model-name>__<preproc>` (e.g. `transreid__letterbox`).
+
+```text
+<work>/split/eval_split_v1.json                         which videos are validation / test
+<work>/templates/<m>/{validation,test}/<video>.npz      embeddings (kit templates)
+<work>/results/<m>/v1/per_video/<video>/report.md       kit report per video (test videos)
+<work>/results/<m>/v1__all_methods/report.md            all methods for the model
+<work>/results/comparison_v1/report.md                  models side by side
+<work>/events/<m>/report.md                             swap/switch events: headline + tables
+<work>/events/<m>/event_results.csv                     one row per query
+<work>/events/<m>/per_video.csv                         per video, with TOTAL rows per split set
+<work>/events/<m>/metrics.json, config.yaml             numbers and the exact settings
+<work>/events/<m>/sheets/<video>/index.md + <problem>.jpg
+<work>/temporal/<m>/report.md                           lag table (lags 1..60), d-bin table, totals per set
+<work>/temporal/<m>/per_lag.csv, per_dbin.csv, per_cell.csv, per_video.csv, metrics.json, plots/   see full-eval-temporal
+<out_dir>/track_set/videos/<video>/meta.json            every crop: label, keypoints, position, events
+<out_dir>/problems/<video>/problems.json                the problem list
+```
+
+## Reading the numbers
+
+- Kit: validation videos set the thresholds, test videos are reported; the per-video reports exist for the test videos only.
+  Sites are one per video (the track set has no site information).
+- Events: the headline is scope `minus_own`. Read `scored / queries` (and the skip reasons) before any rate: a query is
+  scored only when the gallery holds a vehicle with the query's identity. Every rate shows its n. `all` is inflated by the
+  tracker's own track at T; `others` is the old 5b scope. A gate that lowers top-1 relative to "none" removes correct
+  matches; compare before trusting it.
+- Temporal: read the `cross_track` table (the tracker's own continuation removed) and the n of every cell; small d and small lag
+  are easy by physics, a cell with few positives says nothing (details in `full-eval-temporal`).
+- Sheets: one image per problem; each row shows the query history, then the top candidates with cosine, label,
+  positive/negative flag and gate status.
+- A crop's `events` list in `meta.json` shows which problems it belongs to (`role` history / candidate, `offset` from T).
+
+Quick checks:
+```bash
+python - <<'PY'
+import json,glob
+m=json.load(open(sorted(glob.glob("/home/Raid/Data/fe_out/track_set/videos/*/meta.json"))[0]))
+print(m["n_crops"], m["n_tracks"], len(m["problems"]))
+print([c["events"] for t in m["tracks"] for c in t["crops"] if c["events"]][:2])
+PY
+```

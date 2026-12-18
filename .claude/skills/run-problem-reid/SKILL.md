@@ -103,13 +103,13 @@ kit evaluation (per-video / per-site / global reports) and the swap/switch event
 .venv/bin/python -m problem_extractor.full_eval --config <yaml> --encoder <module:function or file.py:function> \
   --model-name <name> --work <new folder outside the repo> [--device cpu|cuda] [--batch 64] \
   [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
-  [--steps problems tracks split templates eval events]
+  [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--steps problems tracks split templates eval events temporal]
 ```
 - The config is the same yaml as section 2 (`videos_dir`, `annotation_dir`, `calibration_dir` and `out_dir` must be set).
   `problems_dir`, if set, is read as it is (never written); else `<out_dir>/problems` is written.
 - Steps: `problems` (problems.json, no crops), `tracks` (`<out_dir>/track_set`; an unfinished one, without `summary.json`, is
   resumed), `split` (every eligible video is in validation or test; needs at least 2 eligible videos, else it stops and lists
-  why each video is not eligible), `templates`, `eval` (kit `run_all`), `events` (`event_eval`). A step whose output exists is
+  why each video is not eligible), `templates`, `eval` (kit `run_all`), `events` (`event_eval`), `temporal` (`temporal_eval`, section 4b of the contract: crop at T-k against the crops at T, per lag and distance bin, all videos; output `<work>/temporal/<model>__<preproc>/`; reuses `--gate-road-m` / `--gate-road-speed-mps` as its distance gate; its last line gives the ungated cross_track AUC and top-1 at lag 1 and the last lag, with the gated top-1 only as a diagnostic; `--d-bins` is passed through too, and the report lists median own-track speed and fps per video and warns when the gate speed is below the median speed). A step whose output exists is
   skipped and says so; rerun the same command to resume. Nothing is deleted or overwritten.
 - Several models can share one `--work`: run the command again with another `--encoder` / `--model-name`. The split is shared,
   templates, kit results (`results/<model>__<preproc>/v1/`) and events (`events/<model>__<preproc>/`) are per model, and
@@ -131,6 +131,10 @@ kit evaluation (per-video / per-site / global reports) and the swap/switch event
   <work>/templates/<model>__<preproc> --out <new folder> [--window N] [--gate-radius-px 100] [--gate-road-m 3]
   [--gate-road-speed-mps 40] [--topk 5] [--no-sheets]`. Outputs: `report.md`, `event_results.csv` (columns per scope, plus
   `own_at_T_is_positive`, `top1_is_own`), `per_video.csv` (with totals per split set), `metrics.json`, `config.yaml`, `sheets/`.
+- Temporal evaluation alone: `python -m problem_extractor.temporal_eval --dataset <out_dir>/track_set --templates
+  <work>/templates/<model>__<preproc> --out <new folder> [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--gate-m 3]
+  [--gate-speed-mps 40] [--no-plots]` (see the `full-eval-temporal` skill). A second `full_eval` run with other temporal options on the
+  same `--work` and model stops, like the events step.
 - Check with the stand-in encoder (a 4x4x4 colour histogram, pipeline only): the pair AUC must be high on the synthetic
   integration data; it says nothing about a real encoder.
 

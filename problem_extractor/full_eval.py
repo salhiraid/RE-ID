@@ -1,8 +1,8 @@
-"""One command, resumable: problems -> tracks -> split -> templates -> eval -> events (docs/FULL_EVAL.md section 2).
+"""One command, resumable: problems -> tracks -> split -> templates -> eval -> events -> temporal (docs/FULL_EVAL.md section 2).
 
   python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <name> --work <dir> \
       [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--gate-radius-px 100] [--gate-road-m 3] \
-      [--gate-road-speed-mps 40] [--steps ...]
+      [--gate-road-speed-mps 40] [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--steps ...]
 
 A step whose output exists is skipped and says so; nothing is deleted or overwritten (the track set is built with
 overwrite false whatever the config says; an unfinished track set, one without summary.json, is resumed). Several models
@@ -20,7 +20,7 @@ from typing import List, Tuple
 
 import yaml
 
-from . import event_eval
+from . import event_eval, temporal_eval
 from .inputs import load_config
 from .pipeline import check_out_dir
 from .pipeline import run as run_problems
@@ -34,7 +34,7 @@ from reid_eval.split import DEFAULT_CRITERIA, eligible_videos  # noqa: E402
 from reid_eval.universal import run_all  # noqa: E402
 import make_split  # noqa: E402  (reid_eval_kit/make_split.py)
 
-STEPS = ("problems", "tracks", "split", "templates", "eval", "events")
+STEPS = ("problems", "tracks", "split", "templates", "eval", "events", "temporal")
 SPLIT_VERSION = "v1"
 
 
@@ -53,6 +53,9 @@ class Ctx:
     gate_radius_px: float = 100.0
     gate_road_m: float = 3.0
     gate_road_speed_mps: float = 40.0
+    max_lag: int = 60
+    t_step: int = 1
+    d_bins: tuple = (1.0, 2.0, 5.0, 10.0, 20.0)
 
     @property
     def problems_dir(self) -> Path:
@@ -81,6 +84,10 @@ class Ctx:
     @property
     def events(self) -> Path:
         return self.work / "events" / self.label
+
+    @property
+    def temporal(self) -> Path:
+        return self.work / "temporal" / self.label
 
 
 def need(path: Path, step: str) -> None:
@@ -169,6 +176,22 @@ def step_events(c: Ctx) -> Tuple[bool, str]:
     return False, f"{r['n_problems']} problems, {event_eval.headline(r)} -> {c.events}"
 
 
+def step_temporal(c: Ctx) -> Tuple[bool, str]:
+    need(c.templates / c.label / "manifest.json", "templates")
+    opts = {"max_lag": c.max_lag, "t_step": c.t_step, "gate_m": c.gate_road_m, "gate_speed_mps": c.gate_road_speed_mps,
+            "d_bin_edges": sorted(float(x) for x in c.d_bins)}
+    if (c.temporal / "report.md").exists():
+        old = yaml.safe_load((c.temporal / "config.yaml").read_text(encoding="utf-8")) if (c.temporal / "config.yaml").exists() else {}
+        diff = {k: (old.get(k), v) for k, v in opts.items() if old.get(k) != v}
+        if diff:
+            raise SystemExit(f"temporal: {c.temporal} exists with other options (old, new): {diff}. The old report is kept and "
+                             f"would not match: use a new --work, or run problem_extractor.temporal_eval standalone with a new --out")
+        return True, f"{c.temporal / 'report.md'} exists"
+    r = temporal_eval.run(c.track_set, c.templates / c.label, c.temporal, max_lag=c.max_lag, t_step=c.t_step,
+                          gate_m=c.gate_road_m, gate_speed=c.gate_road_speed_mps, d_bins=c.d_bins)
+    return False, f"{temporal_eval.headline(r)} -> {c.temporal}"
+
+
 def run(c: Ctx, steps: List[str]) -> None:
     check_out_dir(c.out)
     check_out_dir(c.work)
@@ -183,6 +206,7 @@ def run(c: Ctx, steps: List[str]) -> None:
     print(f"  per-video reports:  {c.results / c.label / SPLIT_VERSION / 'per_video'}/<video>/report.md")
     print(f"  events report:      {c.events / 'report.md'}")
     print(f"  event sheets:       {c.events / 'sheets'}/<video>/index.md")
+    print(f"  temporal report:    {c.temporal / 'report.md'}")
 
 
 def main(argv=None) -> int:
@@ -197,9 +221,12 @@ def main(argv=None) -> int:
     ap.add_argument("--preproc", default="letterbox", choices=["letterbox", "unpad_stretch"])
     ap.add_argument("--val-frac", type=float, default=0.2)
     ap.add_argument("--gate-radius-px", type=float, default=100.0, help="events: motion gate")
-    ap.add_argument("--gate-road-m", type=float, default=3.0, help="events: road gate, base distance (m)")
+    ap.add_argument("--gate-road-m", type=float, default=3.0, help="events and temporal: road / distance gate, base distance (m)")
     ap.add_argument("--gate-road-speed-mps", type=float, default=40.0,
-                    help="events: road gate, allowed speed (m/s) times the frames since the last query crop")
+                    help="events and temporal: gate speed (m/s) times the frames (events: since the last query crop; temporal: the lag) / fps")
+    ap.add_argument("--max-lag", type=int, default=60, help="temporal: largest lag k (frames)")
+    ap.add_argument("--t-step", type=int, default=1, help="temporal: use every s-th frame T")
+    ap.add_argument("--d-bins", type=float, nargs="+", default=[1.0, 2.0, 5.0, 10.0, 20.0], help="temporal: d-bin edges (m)")
     ap.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
     a = ap.parse_args(argv)
     if not 0 < a.val_frac < 1:
@@ -212,7 +239,8 @@ def main(argv=None) -> int:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     cfg = load_config(a.config)
     c = Ctx(cfg, a.config, a.encoder, a.model_name, a.preproc, a.batch, device, a.val_frac,
-            Path(cfg["out_dir"]).resolve(), a.work.resolve(), a.gate_radius_px, a.gate_road_m, a.gate_road_speed_mps)
+            Path(cfg["out_dir"]).resolve(), a.work.resolve(), a.gate_radius_px, a.gate_road_m, a.gate_road_speed_mps,
+            a.max_lag, a.t_step, tuple(a.d_bins))
     run(c, a.steps)
     return 0
 

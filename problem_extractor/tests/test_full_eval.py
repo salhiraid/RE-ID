@@ -24,6 +24,7 @@ def ctx(tmp: Path, val_frac=0.2, **kw) -> fe.Ctx:
 
 
 GATES = {"gate_radius_px": 100.0, "gate_road_m": 3.0, "gate_road_speed_mps": 40.0}
+TEMPORAL = {"max_lag": 60, "t_step": 1, "gate_m": 3.0, "gate_speed_mps": 40.0, "d_bin_edges": [1.0, 2.0, 5.0, 10.0, 20.0]}
 
 
 def touch(path: Path, text="{}"):
@@ -85,12 +86,15 @@ class SkipTest(unittest.TestCase):
         touch(c.results / c.label / "v1__all_methods" / "report.md", "x")
         touch(c.events / "report.md", "x")
         touch(c.events / "config.yaml", yaml.safe_dump(GATES))
+        touch(c.temporal / "report.md", "x")
+        touch(c.temporal / "config.yaml", yaml.safe_dump(TEMPORAL))
         before = sorted(p for p in self.tmp.rglob("*") if p.is_file())
         names = ("run_problems", "run_tracks", "export_templates", "run_all")
         with contextlib.ExitStack() as st:
             mocks = [st.enter_context(mock.patch.object(fe, n)) for n in names]
             mocks.append(st.enter_context(mock.patch.object(fe.make_split, "main")))
             mocks.append(st.enter_context(mock.patch.object(fe.event_eval, "run")))
+            mocks.append(st.enter_context(mock.patch.object(fe.temporal_eval, "run")))
             mocks.append(st.enter_context(mock.patch.object(fe, "build_model_comparison")))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -103,6 +107,7 @@ class SkipTest(unittest.TestCase):
         self.assertEqual(before, sorted(p for p in self.tmp.rglob("*") if p.is_file()))  # nothing created or changed
         self.assertIn("comparison report:", out.getvalue())
         self.assertIn("event sheets:", out.getvalue())
+        self.assertIn("temporal report:", out.getvalue())
 
     def test_steps_run_in_order_and_only_the_selected_ones(self):
         calls = []
@@ -149,21 +154,27 @@ class SkipTest(unittest.TestCase):
         touch(a.results / a.label / "v1__all_methods" / "report.md", "x")
         touch(a.events / "report.md", "x")
         touch(a.events / "config.yaml", yaml.safe_dump(GATES))
+        touch(a.temporal / "report.md", "x")
+        touch(a.temporal / "config.yaml", yaml.safe_dump(TEMPORAL))
         touch(a.track_set / "summary.json")
         with mock.patch.object(fe, "export_templates", lambda *a: touch(b.templates / "other__letterbox" / "manifest.json")) as exp, mock.patch.object(fe, "load_callable"), \
                 mock.patch.object(fe, "run_all", return_value={"results": {"other__letterbox": 1}}) as ra, \
                 mock.patch.object(fe, "build_model_comparison", return_value="cmp.md") as cmp_, \
+                mock.patch.object(fe.temporal_eval, "run", return_value={}) as tp, mock.patch.object(fe.temporal_eval, "headline", return_value="h"), \
                 mock.patch.object(fe.event_eval, "run", return_value={"n_problems": 0, "overall": {
                     "n_queries": 0, "n_scored": 0, "settings": {"none": {"top1_mean": None, "auc": None},
                                                     "motion_road": {"top1_mean": None}}}}) as ev:
-            self.assertEqual([fe.step_split(b)[0], fe.step_templates(b)[0], fe.step_eval(b)[0], fe.step_events(b)[0]],
-                             [True, False, False, False])          # split is shared; the rest is per model
+            self.assertEqual([fe.step_split(b)[0], fe.step_templates(b)[0], fe.step_eval(b)[0], fe.step_events(b)[0], fe.step_temporal(b)[0]],
+                             [True, False, False, False, False])          # split is shared; the rest is per model
             self.assertTrue(fe.step_eval(a)[0])                     # the first model stays skipped
         self.assertEqual(ra.call_args.kwargs["models"], ["other"])
         self.assertEqual(ra.call_args.args[1], b.templates / "other__letterbox")
         cmp_.assert_called_once_with(b.results, "v1")
         self.assertEqual(ev.call_args.args[2], b.events)
         self.assertNotEqual(a.events, b.events)
+        self.assertEqual(tp.call_args.args[2], b.temporal)
+        self.assertNotEqual(a.temporal, b.temporal)
+        self.assertTrue(fe.step_temporal(a)[0])
 
     def test_events_get_the_gate_options_and_print_the_minus_own_headline(self):
         self.c.gate_radius_px, self.c.gate_road_m, self.c.gate_road_speed_mps = 50.0, 5.0, 20.0
@@ -189,8 +200,35 @@ class SkipTest(unittest.TestCase):
                 fe.step_events(self.c)
         ev.assert_not_called()
 
+    def test_temporal_gets_the_options_and_prints_the_headline(self):
+        self.c.max_lag, self.c.t_step, self.c.gate_road_m, self.c.gate_road_speed_mps = 30, 2, 5.0, 20.0
+        touch(self.c.templates / self.c.label / "manifest.json")
+        with mock.patch.object(fe.temporal_eval, "run", return_value={}) as tp, \
+                mock.patch.object(fe.temporal_eval, "headline", return_value="cross_track auc_lag1=0.9"):
+            skipped, msg = fe.step_temporal(self.c)
+        self.assertEqual(tp.call_args.args[2], self.c.temporal)
+        self.assertEqual(tp.call_args.kwargs, {"max_lag": 30, "t_step": 2, "gate_m": 5.0, "gate_speed": 20.0,
+                                            "d_bins": (1.0, 2.0, 5.0, 10.0, 20.0)})
+        self.assertIn("cross_track auc_lag1=0.9", msg)
+        self.assertFalse(skipped)
+
+    def test_temporal_folder_with_other_options_stops(self):
+        touch(self.c.templates / self.c.label / "manifest.json")
+        touch(self.c.temporal / "report.md", "old")
+        touch(self.c.temporal / "config.yaml", yaml.safe_dump({**TEMPORAL, "max_lag": 30}))
+        with mock.patch.object(fe.temporal_eval, "run") as tp:
+            self.c.max_lag = 30
+            self.assertTrue(fe.step_temporal(self.c)[0])
+            self.c.max_lag = 60
+            with self.assertRaisesRegex(SystemExit, r"max_lag': \(30, 60\).*new --work.*temporal_eval standalone"):
+                fe.step_temporal(self.c)
+            self.c.max_lag, self.c.d_bins = 30, (1, 4)                  # the d-bins are part of the resume check
+            with self.assertRaisesRegex(SystemExit, r"d_bin_edges': \(\[1.0, 2.0, 5.0, 10.0, 20.0\], \[1.0, 4.0\]\)"):
+                fe.step_temporal(self.c)
+        tp.assert_not_called()
+
     def test_later_steps_name_the_missing_earlier_step(self):
-        for step, msg in (("templates", "'split'"), ("eval", "'split'"), ("events", "'templates'")):
+        for step, msg in (("templates", "'split'"), ("eval", "'split'"), ("events", "'templates'"), ("temporal", "'templates'")):
             with self.assertRaisesRegex(SystemExit, msg):
                 getattr(fe, f"step_{step}")(self.c)
 
@@ -232,6 +270,9 @@ class CliTest(unittest.TestCase):
     def test_device_sets_reid_device(self):
         (c, steps), env = self.run_main(["--device", "cpu", "--gate-road-m", "7", "--gate-road-speed-mps", "25"])
         self.assertEqual((c.gate_radius_px, c.gate_road_m, c.gate_road_speed_mps), (100.0, 7.0, 25.0))
+        self.assertEqual((c.max_lag, c.t_step), (60, 1))
+        (c, _), _ = self.run_main(["--max-lag", "20", "--t-step", "5", "--d-bins", "2", "8"])
+        self.assertEqual((c.max_lag, c.t_step, c.d_bins), (20, 5, (2.0, 8.0)))
         self.assertEqual((c.device, env["REID_DEVICE"], env["CUDA_VISIBLE_DEVICES"]), ("cpu", "cpu", ""))
         self.assertEqual((c.preproc, c.val_frac, steps), ("letterbox", 0.2, list(fe.STEPS)))
         (c, _), env = self.run_main(["--device", "cuda"], {"CUDA_VISIBLE_DEVICES": "2"})
