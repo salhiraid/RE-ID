@@ -17,3 +17,7 @@ video_ids: null                          # optional explicit list of video ids (
 overwrite: false                         # refuse to overwrite existing problems.json / meta.json
 calibration_dir: /path/to/calibration    # track dataset only (problem_extractor.track_dataset): MESTA XML per video <calibration_dir>/<video_id>.xml; missing = no positions
 ground_convention: snippet               # track dataset only: snippet (verge x+w/4, central x+3w/4; default) | alternative (alternative_fractions)
+problems_dir: null                       # track dataset only: folder with <problems_dir>/<video_id>/problems.json for the crop events; null = <out_dir>/problems
+split_mixed_tracks: true                 # track dataset only: a hypothesis whose GT labels change is split into one kit track per label run (<hypo>_s<k>)
+min_segment_crops: 3                     # track dataset only: a label run with fewer crops is merged into the neighbouring run
+resume: false                            # track dataset only (or --resume): keep an existing track_set, skip videos that have a meta.json, rebuild the others in place

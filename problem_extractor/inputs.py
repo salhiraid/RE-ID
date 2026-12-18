@@ -13,7 +13,8 @@ REQUIRED_KEYS = ["eval_all", "out_dir"]
 DEFAULTS = {"csv": None, "videos_dir": None, "window_frames": None, "crop_size": 224, "min_box_px": 32,
             "video_ids": None, "overwrite": False, "frame_base": 0, "algo_root": None, "tracking_dir": None,
             "dataset_version": 2, "candidates": True, "min_track_crops": 2, "annotation_dir": None,
-            "calibration_dir": None}
+            "calibration_dir": None, "problems_dir": None, "split_mixed_tracks": True, "min_segment_crops": 3,
+            "resume": False}
 
 
 def load_config(path: Path, dry_run: bool = False) -> dict:
@@ -37,6 +38,8 @@ def load_config(path: Path, dry_run: bool = False) -> dict:
         raise SystemExit("window_frames must be >= 0")
     if int(cfg["min_track_crops"]) < 1:
         raise SystemExit("min_track_crops must be >= 1")
+    if int(cfg["min_segment_crops"]) < 1:
+        raise SystemExit("min_segment_crops must be >= 1")
     if int(cfg["frame_base"]) not in (0, 1):
         raise SystemExit("frame_base must be 0 or 1")
     cfg["frame_base"] = int(cfg["frame_base"])

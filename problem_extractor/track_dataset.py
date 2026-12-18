@@ -2,8 +2,14 @@
 
   python -m problem_extractor.track_dataset --config <yaml>
 
-Output: <out_dir>/track_set/videos/<id>/meta.json and crops/<track_id>/<frame>.jpg, the layout that reid_eval_kit reads
-(reid_eval_kit/DATASET_FORMAT.md). Each tracker hypothesis is one track (track_id = hypo id, tracklet_id = <id>_<hypo>).
+Output: <out_dir>/track_set/videos/<id>/meta.json and crops/<hypo>/<frame>.jpg, the layout that reid_eval_kit reads
+(reid_eval_kit/DATASET_FORMAT.md). A tracker hypothesis is one track (track_id = hypo id, tracklet_id = <id>_<hypo>), unless
+split_mixed_tracks is on and its labels change: then one track per label run (<hypo>_s<k>), the crops stay in crops/<hypo>/.
+meta.json has "track_set_version" 2, "window_frames" (the event window of the history / events) and "site" = the video id (the track set has no real site information; one site per video keeps the kit's
+site-level variants from pooling crops of different videos). With resume (config key or --resume) an existing track_set is
+kept, a video with a meta.json is skipped, and any other video is rebuilt in place; summary.json is rebuilt from all meta.json.
+Each crop lists the swap/switch problems it belongs to (events) and meta.json lists the problems of the video, with the
+history of each involved hypothesis (docs/FULL_EVAL.md section 3).
 A box is rejected (listed in rejected_crops, not a crop) when it is smaller than min_box_px or cut by the image edge,
 or when its frame is not in the video. Labels: annotation id by IoU >= 0.5 at the same frame (problem_extractor.annotations);
 the track identity is the most frequent crop label. Position: calibration/<id>.xml (MESTA) projects the ground point of
@@ -18,6 +24,7 @@ import shutil
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
+from itertools import groupby
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -27,7 +34,7 @@ from dataset_generator.calib import CalibrationError, Parameters, Plane, load_ca
 from dataset_generator.geometry import ground_fraction, ground_point_px, is_cut_by_edge, letterbox_crop
 
 from .annotations import annotation_id, load_annotations
-from .crops import JPEG_QUALITY, keypoint_meta, track_identity
+from .crops import CROP_TYPES, JPEG_QUALITY, kalman_box, keypoint_meta, lost_frames, track_identity
 from .inputs import find_tracking_file, find_video, load_config, tracking_folder, tracking_index, video_index
 from .parsers import Pred, parse_tracking, read_text
 from .pipeline import check_out_dir
@@ -85,8 +92,83 @@ def crop_record(frame: int, rel: str, p: Pred, box: dict, pad: Tuple[int, int], 
     return rec
 
 
+def label_runs(crops: List[dict], min_crops: int) -> List[List[dict]]:
+    """Split the crops of one hypothesis (sorted by frame) into runs of one GT label (docs/FULL_EVAL.md 3.1).
+    Unlabelled crops join the previous run (the next one at the start). While a run is shorter than min_crops and several
+    runs remain, the shortest run (ties: leftmost) is merged into its longer neighbour (ties: the previous one); then
+    neighbouring runs of the same label are joined. Crop labels are kept."""
+    labels, cur = [], None
+    for c in crops:
+        cur = c["identity_id"] if c["identity_id"] is not None else cur
+        labels.append(cur)
+    first = next((lab for lab in labels if lab is not None), None)
+    labels = [first if lab is None else lab for lab in labels]  # leading unlabelled crops: the next run
+    runs = [[lab, [c for _, c in grp]] for lab, grp in groupby(zip(labels, crops), key=lambda lc: lc[0])]
+    while len(runs) > 1 and min(len(r[1]) for r in runs) < min_crops:
+        i = min(range(len(runs)), key=lambda k: (len(runs[k][1]), k))
+        j = i - 1 if i > 0 and (i == len(runs) - 1 or len(runs[i - 1][1]) >= len(runs[i + 1][1])) else i + 1
+        runs[j][1] = runs[i][1] + runs[j][1] if j > i else runs[j][1] + runs[i][1]
+        del runs[i]
+    joined: List[list] = []
+    for lab, cs in runs:
+        if joined and joined[-1][0] == lab:
+            joined[-1][1] += cs
+        else:
+            joined.append([lab, cs])
+    return [cs for _, cs in joined]
+
+
+def crop_events(problems: List[dict], window: int) -> Tuple[Dict[int, List[dict]], Dict[int, List[dict]]]:
+    """Swap / switch problems with an event frame, indexed by involved hypothesis (history) and by event frame (candidate)."""
+    by_hypo: Dict[int, List[dict]] = {}
+    by_frame: Dict[int, List[dict]] = {}
+    for p in problems:
+        if p["type"] in CROP_TYPES and p["frame"] is not None:
+            for h in p["hypo_ids"]:
+                by_hypo.setdefault(h, []).append(p)
+            by_frame.setdefault(p["frame"], []).append(p)
+    return by_hypo, by_frame
+
+
+def events_of(h: int, frame: int, index, window: int) -> List[dict]:
+    """The events of one crop: role history inside the window of a problem of h, role candidate at T for other hypotheses."""
+    by_hypo, by_frame = index
+    ev = [{"problem_id": p["problem_id"], "type": p["type"], "role": "history", "event_frame": p["frame"],
+           "offset": frame - p["frame"]} for p in by_hypo.get(h, []) if abs(frame - p["frame"]) <= window]
+    ev += [{"problem_id": p["problem_id"], "type": p["type"], "role": "candidate", "event_frame": p["frame"],
+            "offset": 0} for p in by_frame.get(frame, []) if h not in p["hypo_ids"]]
+    return ev
+
+
+def video_problems(problems: List[dict], tracking: Dict[int, Dict[int, Pred]], window: int) -> List[dict]:
+    """The problems of the video for meta.json; swap / switch with a frame get the history of each involved hypothesis."""
+    out = []
+    for p in problems:
+        e = {k: p[k] for k in ("problem_id", "type", "frame", "hypo_ids", "gt_ids")}
+        e["note"] = p.get("note")
+        if p["type"] in CROP_TYPES and p["frame"] is not None:
+            t, hist = p["frame"], {}
+            for h in p["hypo_ids"]:
+                track = tracking.get(h, {})
+                frames = sorted(track)
+                hist[str(h)] = {"kalman_pred_box": kalman_box(track, frames, t),
+                                "lost_frames": lost_frames(frames, t - window, t + window),
+                                "frames_with_box": [f for f in frames if t - window <= f <= t + window]}
+            e["history"] = hist
+        out.append(e)
+    return out
+
+
+def load_problems(problems_dir: Path, vid: str) -> List[dict]:
+    path = problems_dir / vid / "problems.json"
+    if not path.is_file():
+        log.warning("%s: no %s; no events and an empty problems list for this video", vid, path)
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def build_video(vid: str, video_file: Path, tracking: dict, anns: dict, occ: dict, cal_path: Optional[Path],
-                cfg: dict, root: Path) -> dict:
+                cfg: dict, root: Path, problems: Optional[List[dict]] = None) -> dict:
     """Decode the video once, write one crop per kept box, return meta.json content."""
     cap = cv2.VideoCapture(str(video_file))
     if not cap.isOpened():
@@ -157,16 +239,29 @@ def build_video(vid: str, video_file: Path, tracking: dict, anns: dict, occ: dic
     n_pos = sum("position_road_m" in c for cs in kept.values() for c in cs)
     if cal is not None and n_pos < 0.5 * n_boxes:
         log.warning("%s: only %d of %d crops have a road position (%.0f%%)", vid, n_pos, n_boxes, 100 * n_pos / n_boxes)
-    tracks, labels = [], Counter()
+    window, split, min_seg = int(cfg["window_frames"]), bool(cfg.get("split_mixed_tracks", True)), int(cfg.get("min_segment_crops", 3))
+    problems = problems or []
+    ev_index = crop_events(problems, window)
+    tracks, labels, n_split = [], Counter(), 0
     for h in sorted(kept):
         crops = sorted(kept[h], key=lambda c: c["frame"])
         for c in crops:
             labels[c["label_source"]] += 1
-        ident = track_identity([c["identity_id"] for c in crops])
-        tracks.append({"track_id": str(h), "tracklet_id": f"{vid}_{h}", "identity_id": ident,
-                       "label_source": "annotation_iou" if ident is not None else "unlabelled", "crops": crops})
+            c["events"] = events_of(h, c["frame"], ev_index, window)
+        runs = label_runs(crops, min_seg) if split else [crops]
+        n_split += len(runs) > 1
+        for k, run_crops in enumerate(runs, 1):
+            tid = f"{h}_s{k}" if len(runs) > 1 else str(h)
+            ident = track_identity([c["identity_id"] for c in run_crops])
+            tr = {"track_id": tid, "hypo_id": h, "tracklet_id": f"{vid}_{tid}", "identity_id": ident,
+                  "label_source": "annotation_iou" if ident is not None else "unlabelled", "crops": run_crops}
+            if len(runs) > 1:
+                tr["segment"] = {"index": k, "n_segments": len(runs)}
+            tracks.append(tr)
     return {
-        "video_id": vid, "n_crops": sum(len(t["crops"]) for t in tracks), "n_tracks": len(tracks), "tracks": tracks,
+        "video_id": vid, "site": vid, "track_set_version": 2, "window_frames": window, "split_mixed_tracks": split, "n_hypotheses": len(kept),
+        "n_split_hypotheses": n_split, "n_crops": sum(len(t["crops"]) for t in tracks), "n_tracks": len(tracks),
+        "tracks": tracks, "problems": video_problems(problems, tracking, window),
         "label_source_counts": dict(labels), "rejected_crops": rejected,
         "calibration": {"available": cal is not None, "file": str(cal_path) if cal is not None else None,
                         "road_side": cal.road_side if cal is not None else None,
@@ -186,7 +281,8 @@ def run(cfg: dict) -> dict:
     out = Path(cfg["out_dir"]).resolve()
     check_out_dir(out)
     root = out / "track_set"
-    if root.exists():
+    resume = bool(cfg.get("resume"))
+    if root.exists() and not resume:
         if not cfg["overwrite"]:
             raise SystemExit(f"{root} exists and overwrite is false; set overwrite: true or a new out_dir")
         shutil.rmtree(root)
@@ -195,8 +291,12 @@ def run(cfg: dict) -> dict:
     ids = sorted(cfg["video_ids"] or index)
     cal_dir = Path(cfg["calibration_dir"]).resolve() if cfg.get("calibration_dir") else None
     ann_dir = Path(cfg["annotation_dir"]).resolve() if cfg.get("annotation_dir") else None
+    problems_dir = Path(cfg["problems_dir"]).resolve() if cfg.get("problems_dir") else out / "problems"
     summary: Dict[str, dict] = {"videos": {}, "missing_video": [], "errors": {}, "no_tracking": []}
     for vid in ids:
+        if resume and (root / "videos" / vid / "meta.json").is_file():
+            log.info("%s: meta.json exists, skipped (resume)", vid)
+            continue
         tf = find_tracking_file(index, vid)
         if tf is None:
             summary["no_tracking"].append(vid)
@@ -211,16 +311,23 @@ def run(cfg: dict) -> dict:
         occ = load_occlusion(ann_path) if ann_path else {}
         cal_path = cal_dir / f"{vid}.xml" if cal_dir else None
         try:
-            meta = build_video(vid, video, tracking, anns, occ, cal_path, cfg, root / "videos" / vid)
+            meta = build_video(vid, video, tracking, anns, occ, cal_path, cfg, root / "videos" / vid,
+                               load_problems(problems_dir, vid))
         except (CalibrationError, RuntimeError, ValueError) as e:
             summary["errors"][vid] = str(e)
             log.error("%s: %s", vid, e)
             continue
+        meta["bad_tracking_lines"] = bad
         (root / "videos" / vid).mkdir(parents=True, exist_ok=True)
-        (root / "videos" / vid / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-        summary["videos"][vid] = {"n_crops": meta["n_crops"], "n_tracks": meta["n_tracks"],
-                                  "calibration_available": meta["calibration"]["available"],
-                                  "bad_tracking_lines": bad}
+        tmp = root / "videos" / vid / "meta.json.tmp"  # meta.json marks a finished video: never leave it half written
+        tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        tmp.replace(root / "videos" / vid / "meta.json")
+    for mp in sorted((root / "videos").glob("*/meta.json")):  # every finished video, also those of an earlier resumed run
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        summary["videos"][m["video_id"]] = {
+            "n_crops": m["n_crops"], "n_tracks": m["n_tracks"], "n_hypotheses": m["n_hypotheses"],
+            "n_split_hypotheses": m["n_split_hypotheses"], "n_problems": len(m["problems"]),
+            "calibration_available": m["calibration"]["available"], "bad_tracking_lines": m.get("bad_tracking_lines")}
     summary["n_crops"] = sum(v["n_crops"] for v in summary["videos"].values())
     summary["n_tracks"] = sum(v["n_tracks"] for v in summary["videos"].values())
     root.mkdir(parents=True, exist_ok=True)
@@ -231,9 +338,11 @@ def run(cfg: dict) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="problem_extractor.track_dataset")
     ap.add_argument("--config", required=True, type=Path)
+    ap.add_argument("--resume", action="store_true", help="keep an existing track_set; skip videos that have a meta.json")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
     cfg = load_config(args.config)
+    cfg["resume"] = cfg["resume"] or args.resume
     s = run(cfg)
     print(f"videos={len(s['videos'])} tracks={s['n_tracks']} crops={s['n_crops']} "
           f"errors={len(s['errors'])} out={Path(cfg['out_dir']).resolve() / 'track_set'}")

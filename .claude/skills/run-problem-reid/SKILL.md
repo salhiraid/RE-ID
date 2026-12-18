@@ -77,7 +77,8 @@ results dir `/tmp/run_logs_check2` (a new folder). Replace them with your own co
   --out <results_dir>
 ```
 Options: `--gate-radius-px` (default 100, the motion gate), `--batch` (default 64),
-`--device cpu` (the only choice; the encoder runs on CPU).
+`--device cpu|cuda` (default: `REID_DEVICE` from the environment, else `cpu`; `cpu` hides CUDA, `cuda` keeps
+`CUDA_VISIBLE_DEVICES` as set, e.g. `CUDA_VISIBLE_DEVICES=2` picks the GPU).
 
 Outputs in `<results_dir>`: `report.md` (tables and definitions), `event_results.csv` (one row
 per problem), `metrics.json`, `config.yaml` (the exact settings), `embeddings.npz`.
@@ -92,6 +93,46 @@ Verified on the example with a stand-in encoder (a 4x4x4 colour histogram, for t
 ```
 Last line: `queries=26 scored=1 top1_mean_ungated=0.0 top1_mean_gated=1.0 pair_auc=0.6584645669291339`
 (stand-in encoder re-created after the scratch wipe; the numbers are for the pipeline check only).
+
+## 3b. Whole dataset: full_eval (track set, kit evaluation, swap/switch events)
+
+Contract: `docs/FULL_EVAL.md`. One resumable command: crops every tracked box of every video once, encodes once, runs the
+kit evaluation (per-video / per-site / global reports) and the swap/switch event evaluation from the same templates.
+
+```bash
+.venv/bin/python -m problem_extractor.full_eval --config <yaml> --encoder <module:function or file.py:function> \
+  --model-name <name> --work <new folder outside the repo> [--device cpu|cuda] [--batch 64] \
+  [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
+  [--steps problems tracks split templates eval events]
+```
+- The config is the same yaml as section 2 (`videos_dir`, `annotation_dir`, `calibration_dir` and `out_dir` must be set).
+  `problems_dir`, if set, is read as it is (never written); else `<out_dir>/problems` is written.
+- Steps: `problems` (problems.json, no crops), `tracks` (`<out_dir>/track_set`; an unfinished one, without `summary.json`, is
+  resumed), `split` (every eligible video is in validation or test; needs at least 2 eligible videos, else it stops and lists
+  why each video is not eligible), `templates`, `eval` (kit `run_all`), `events` (`event_eval`). A step whose output exists is
+  skipped and says so; rerun the same command to resume. Nothing is deleted or overwritten.
+- Several models can share one `--work`: run the command again with another `--encoder` / `--model-name`. The split is shared,
+  templates, kit results (`results/<model>__<preproc>/v1/`) and events (`events/<model>__<preproc>/`) are per model, and
+  `results/comparison_v1/` is rebuilt over every evaluated model.
+- Work and out_dir inside a git repository are refused. `--device` sets `REID_DEVICE` and goes to the kit evaluation.
+- Output paths are printed at the end: `<work>/results/comparison_v1/report.md`, per-video reports
+  `<work>/results/<model>__<preproc>/v1/per_video/<video>/report.md`, `<work>/events/<model>__<preproc>/report.md` and its
+  `sheets/<video>/index.md`.
+- Event definition (`docs/FULL_EVAL.md` section 4, differs from the `reid_problem` scope): query = the crops of an involved
+  hypothesis in `[T - window, T - 1]` (never the crop at T). Gallery = the crops at frame T, in three scopes computed in every
+  run: `minus_own` (headline: every hypothesis at T except the query's own), `all` (own included: inflated by the tracker's
+  own continuation, reported only) and `others` (hypotheses not in `hypo_ids`, the 5b scope). Gates (full tables for
+  `minus_own`): motion (100 px around the Kalman box) and road (`3 m + 40 m/s * (T - last query frame) / fps`, both
+  untuned). Every rate in the report shows its n. The final printed line is the `minus_own` headline. The window is
+  `window_frames` of meta.json (`--window` overrides; 60 only if both are missing, and the report says so).
+- A second `full_eval` run with other gate options on the same `--work` and model stops (the old events report would not
+  match): use a new `--work`, or run `event_eval` standalone with a new `--out`.
+- Event evaluation alone: `python -m problem_extractor.event_eval --dataset <out_dir>/track_set --templates
+  <work>/templates/<model>__<preproc> --out <new folder> [--window N] [--gate-radius-px 100] [--gate-road-m 3]
+  [--gate-road-speed-mps 40] [--topk 5] [--no-sheets]`. Outputs: `report.md`, `event_results.csv` (columns per scope, plus
+  `own_at_T_is_positive`, `top1_is_own`), `per_video.csv` (with totals per split set), `metrics.json`, `config.yaml`, `sheets/`.
+- Check with the stand-in encoder (a 4x4x4 colour histogram, pipeline only): the pair AUC must be high on the synthetic
+  integration data; it says nothing about a real encoder.
 
 ## Definitions used by the evaluation (fixed by the user)
 
@@ -136,4 +177,4 @@ Last line: `queries=26 scored=1 top1_mean_ungated=0.0 top1_mean_gated=1.0 pair_a
 | `ValueError: ... was made for '<old>', not '<new>'` | use a new `--out` for the new encoder, or after the dataset was rebuilt (the key includes a hash of every `meta.json`) |
 | `no crops in ... (empty problem set)` | the full run was not done (`--dry_run` writes no crops), or `videos_dir` is null or wrong |
 | `ids_without_eval` / `ids_eval_without_prediction` in `summary.json` | an id is missing from one side; check the folder names |
-| `--device cuda` rejected | only `cpu` is accepted |
+| `--device` rejected | only `cpu` and `cuda` are accepted |

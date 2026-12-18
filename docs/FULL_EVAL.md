@@ -1,0 +1,157 @@
+# Full-dataset evaluation with the eval kit, plus swap/switch event evaluation
+
+**Status:** v0.3 contract (written before the code). Scope: `problem_extractor/track_dataset.py` (events in the metadata),
+`problem_extractor/event_eval.py` (event evaluation from templates), `problem_extractor/full_eval.py` (one command).
+Builds on `docs/PROBLEM_REID_V2.md` (formats, labels, switch rule) and `reid_eval_kit/` (templates, split, evaluation).
+
+## 1. Goal
+
+1. Crop **every** tracked box of **every** frame of **every** video (the track set), with per-crop metadata: GT identity
+   (annotation IoU), keypoint visibility, 3D road position, occlusion, **and the problem events the crop belongs to**.
+2. Encode the whole track set **once** and write **kit templates** (`reid_eval_kit/TEMPLATE_FORMAT.md`).
+3. Evaluate the whole dataset with the kit (`run_eval.py`): video separation (validation / test split by video), per-video,
+   per-site and global reports, match sheets.
+4. Evaluate the **problem events** (swap, switch) from the same templates: per event, the history of each involved track
+   against all detections at the event frame T, with the motion gate and the 3D road gate, plus per-event sheets per video.
+
+Nothing is encoded twice: the problem crops of `problem_set_v2` are not needed for this path (only `problems.json`).
+
+## 2. Pipeline (one command, resumable)
+
+```
+python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <name> --work <dir> \
+    [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40]
+```
+
+Steps, in order. A step whose output exists is skipped (a message says so); nothing is ever deleted or overwritten.
+
+| step | what | output |
+|---|---|---|
+| `problems` | `python -m problem_extractor --dry_run` logic: `problems.json` per video, no crops | `<out_dir>/problems/<id>/problems.json` |
+| `tracks` | `track_dataset.run(cfg)` with events | `<out_dir>/track_set/` |
+| `split` | kit `build_split` with n_val / n_test derived from the eligible video count | `<work>/split/eval_split_v1.json` |
+| `templates` | kit `export_templates` | `<work>/templates/<model>__<preproc>/` |
+| `eval` | kit `run_all` (all default variants, per-subset reports, match sheets) | `<work>/results/` |
+| `events` | `event_eval` | `<work>/events/<model>__<preproc>/` |
+
+`--steps` selects a subset (default: all). The config is the existing `configs/problem_extractor.yaml` plus the keys of section 3.
+`--device` sets `REID_DEVICE` (the encoders read it) and is passed to the kit evaluation.
+
+Split rule (video separation): let E = eligible videos (kit criteria). `n_val = min(max(1, round(val_frac * E)), E - 1)` (the test set is never empty; the kit keeps whole sites together, so validation can overshoot), `n_test = E - n_val`
+(every eligible video is used; no video is in both sets). If E < 2: stop with a message that lists, per video, why it is not eligible
+(`eligible_videos` returns the reasons). The split warns (kit warning, kept) when site-disjoint validation is impossible.
+
+## 3. Track set metadata (changes to `track_dataset.py`)
+
+New config keys: `problems_dir` (default `<out_dir>/problems`; if a video has no `problems.json`, a warning and no events for it),
+`split_mixed_tracks` (default true), `min_segment_crops` (default 3). `window_frames` (existing key) is the event window.
+
+### 3.1 Tracks: one tracker hypothesis = one object, unless its labels change
+
+The kit takes **one identity per track**. A hypothesis that follows two GT vehicles (a swap) would put crops of vehicle B in the
+track of vehicle A and corrupt the positives of the whole-dataset evaluation. Therefore, with `split_mixed_tracks`:
+
+- Per hypothesis, crops sorted by frame, each with its own label (`identity_id`, null when unlabelled).
+- Runs = maximal consecutive crops of the same non-null label. Null-label crops join the previous run (the next run if none before).
+- Short runs (v0.2, order independent): while some run is shorter than `min_segment_crops` and more than one run remains, take the
+  shortest run (ties: leftmost) and merge it into its longer neighbour (the previous one on a tie; the only neighbour at an end);
+  then join neighbouring runs with the same label. A run's length counts its attached unlabelled crops. Crop labels are **not**
+  changed (the crop keeps its own `identity_id`).
+- One run -> one track, as today. Several runs -> one track per run.
+
+Track fields: `track_id` = `"<hypo>"` for a single run, `"<hypo>_s<k>"` (k = 1, 2, ...) for the runs of a split hypothesis;
+`hypo_id` (int, new); `tracklet_id` = `"<video_id>_<track_id>"`; `identity_id` = most frequent label of the run's crops (null when
+none); `segment` = `{"index": k, "n_segments": n}` only when split. **`crop_file` stays `crops/<hypo>/<frame>.jpg`** (the files
+are not duplicated and not moved). Verify that the kit loader accepts several tracks whose crops live in one folder; if it does not,
+stop and report instead of changing the kit.
+
+`meta.json` also gets `"window_frames"` (the config value; the event window) and `"site": "<video_id>"` (the track set has no site information; one site per video keeps the kit's site-level variants from pooling crops across different videos), and: `track_set_version: 2`, `split_mixed_tracks`, `n_hypotheses`, `n_split_hypotheses`.
+
+### 3.2 Events
+
+Per crop, new field `events`: list of `{"problem_id", "type", "role", "event_frame", "offset"}`, where
+- `role: "history"` when the crop's hypothesis is in the problem's `hypo_ids` and `event_frame - window <= frame <= event_frame + window`
+  (`offset = frame - event_frame`);
+- `role: "candidate"` when `frame == event_frame` and the hypothesis is **not** in `hypo_ids`.
+Problems with `frame: null` (a switch whose h2 has no box) have no crop events but stay in the list below.
+
+Video level, new field `problems`: one entry per problem of `problems.json`:
+```json
+{"problem_id": "787_swap_1", "type": "swap", "frame": 265, "hypo_ids": [58, 63], "gt_ids": [26],
+ "note": null,
+ "history": {"58": {"kalman_pred_box": [x, y, w, h] | null, "lost_frames": [..], "frames_with_box": [..]}}}
+```
+`history[h]` covers frames in `[T-window, T+window]`: `frames_with_box` = tracking frames with a box (before the crop
+rejection of too_small / cut_by_edge), `lost_frames` = frames in the window with no box, between the first and last box of `h`
+(any gap), `kalman_pred_box` = `crops.kalman_box(track, frames, T)` on the full tracking of `h` (existing function, motion rule of
+`docs/PROBLEM_REID_V2.md` section 4 item 3). Other problem types (`miss_*`, `precision`) are copied with `frame`, `hypo_ids`,
+`gt_ids` and no `history` (they are not evaluated here, only listed).
+
+## 4. Event evaluation (`event_eval.py`)
+
+```
+python -m problem_extractor.event_eval --dataset <out_dir>/track_set --templates <work>/templates/<model>__<preproc> --out <dir>
+    [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] [--window 60] [--topk 5] [--no-sheets]
+```
+
+Embeddings: read the `<templates>/{validation,test}/<video>.npz` files, joined on `crop_uid` (the template check
+`check_alignment` is the kit's; use it). Videos that have problems but no template (not in the split) are listed in the report
+(count + ids) and skipped. Crop images for sheets are read from the track set.
+
+Per swap / switch problem with a frame T. **Changed after the audit (v0.2), decided by the lead from the user's stated goal
+("match the history of every track at T-N..T-1 against all detections at T")**; it replaces the query/gallery scope of
+`docs/PROBLEM_REID_V2.md` section 5b for this evaluation only (`reid_problem` keeps 5b):
+- **Query** = one per involved hypothesis h (duplicates in `hypo_ids` counted once): its crops (all its tracks/segments) with
+  `T - window <= frame < T` (strictly before T: offset < 0). A hypothesis with no such crop is skipped (reason "no history crop
+  before T"; e.g. the new hypothesis h2 of a switch). Query identity = most frequent crop `identity_id` (ties to the smaller id,
+  numeric order for numeric ids); none -> skipped ("no identity on history crops before T").
+- **Gallery scopes** (v0.3, all computed in every run): crops at frame T of the video's hypotheses, per query:
+  `minus_own` (**headline**) = every hypothesis at T except the query's own (the other involved hypothesis stays: a switch's correct
+  match is h2 at T); `all` = every hypothesis at T including the query's own (the tracker's own continuation is in the gallery, so
+  it is often the top-1 by construction: reported, never the headline); `others` = hypotheses not in `hypo_ids` (the 5b scope).
+  Nothing is pooled across problems. The report defines the three scopes. Gate tables (none / motion / road / motion+road) are
+  given for `minus_own`; `all` and `others` get one compact table each (no gate and motion gate). `event_results.csv` has columns
+  `own_at_T_is_positive` and `top1_is_own` (for `all`). The `--gallery` option does not exist.
+- **Pair** = (query crop, gallery crop), positive when both crop `identity_id` are non-null and equal, negative when non-null and
+  different, excluded otherwise.
+- **Score** of a gallery crop = cosine to the query (variants `mean` = cosine of the mean of unit vectors, `max` = best crop), as
+  in `reid_problem.query_score`. Reuse `reid_problem` helpers (`unit`, `query_score`, `centre_dist`, `tar_at_far`, `pct`,
+  `exact_auc`) by import; do not copy them.
+- **Gates**: `motion` = gallery box centre within `--gate-radius-px` of `kalman_pred_box` (null prediction = not gated);
+  `road` = gallery crop `position_road_m` within `--gate-road-m + --gate-road-speed-mps * (T - last_query_frame) / fps` metres of the road position of the query's last crop (the last crop before T; defaults 3 m and 40 m/s, untuned; `fps` = `crop_params.effective_fps`, 30 if missing) (a crop without a
+  reliable position on either side = not gated). Report four settings: none, motion, road, motion+road. A gate that removes every
+  candidate counts as a miss.
+- Metrics per setting: top-1, top-3 over scored queries (a query is scored when the gallery has at least one candidate with the
+  query's identity), mean rank of the first positive, pair AUC (exact, with the pair labels), TAR at FAR 1 % (only when at least
+  100 negatives, else "n/a"), counts of skipped queries by reason.
+- Breakdowns: by problem type, by "lost" (any gap in the window, as in v2), by distance-from-camera bin of the query's last crop
+  (`<20 m`, `20-40 m`, `>=40 m`, `unknown`), by keypoint bin of the query's last crop (`BINS` of `reid_problem`), by video, by split set (validation / test; totals are also given per set). Every table cell that is a rate shows its `n`.
+
+Outputs in `--out`: `report.md` (definitions, tables, the list of videos skipped), `event_results.csv` (one row per query),
+`per_video.csv`, `metrics.json`, `config.yaml` (exact settings, template dir, manifest hash), and, unless `--no-sheets`,
+`sheets/<video_id>/<problem_id>.jpg`: one image per problem, a header (type, T, hypotheses, GT ids, result per gate setting),
+one row per query = the history crops (at most 6, evenly spaced up to T, each with its frame offset and label) then the top
+`--topk` gallery crops (cosine, label, positive / negative flag, gate status), and `sheets/<video_id>/index.md` listing the
+problems. Drawing helpers of `reid_eval_kit/reid_eval/matches.py` may be reused if their signatures fit.
+
+## 5. Tests and checks
+
+- Unit tests for every rule above on tiny synthetic `meta.json` + template npz files (no video, no GPU): segment splitting,
+  event roles, kalman field, query / gallery / pair labels, each gate, bins, skipped reasons, the cache/alignment refusal, the sheet
+  is written and is a readable JPEG.
+- Integration test (script or unittest, outside the repo for data): two videos (`787` and a renamed copy `788`: tracking, eval
+  files, annotation, calibration, synthetic 1920x1080 video whose boxes are filled with a colour per **GT annotation id**) and a
+  4x4x4 colour histogram stand-in encoder: `full_eval` runs every step; the kit evaluation and `event_eval` finish; the result on
+  this synthetic data must be a high pair AUC (a pipeline check only, not a re-ID result).
+- Existing tests must still pass: `.venv/bin/python -m unittest discover -s problem_extractor/tests -t .` and the kit selftest
+  (`cd reid_eval_kit && ../.venv/bin/python selftest.py`).
+- Docs: this file stays the contract (update it when something changes); `docs/PROBLEM_REID_V2.md` is not edited except to link here;
+  `.claude/skills/run-problem-reid/SKILL.md` gets the new command and the `--device cuda` fix (`reid_problem` accepts `cpu|cuda`).
+
+## 6. Decisions made without the user (listed in the final report)
+
+- Mixed hypotheses are split by label run for the kit view (section 3.1); the problem-event view regroups by `hypo_id`.
+- Unlabelled tracks (identity null) keep the kit default: the tracklet id is their identity, so they only form negatives.
+- Gate defaults: 100 px (motion, as before), 3 m + 40 m/s (road) - starting values, to tune on real data.
+- Every eligible video is in validation or test; `val_frac` 0.2.
+- No site information exists in the track set, so site-disjoint validation is not possible (kit warning kept).
