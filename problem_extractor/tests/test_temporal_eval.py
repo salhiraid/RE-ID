@@ -566,6 +566,38 @@ class SheetsTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return te.run(self.data, self.tdir, self.tmp / name, max_lag=3, d_bins=EDGES, problems_only=True, make_plots=False, **kw)
 
+    def report(self, name):
+        return (self.tmp / name / "report.md").read_text(encoding="utf-8")
+
+    def test_no_sheets_line_when_off_not_problems_only_or_failing(self):
+        res = self.run_te("ns1", sheets=False)
+        self.assertEqual(te.no_sheets_line(res["sheets"]), "no sheets written, reason: `--no-sheets`")
+        self.assertIn("no sheets written, reason: `--no-sheets`", self.report("ns1"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = te.run(self.data, self.tdir, self.tmp / "ns2", max_lag=3, d_bins=EDGES, make_plots=False, t_step=1)
+        self.assertIn("no sheets written, reason: sheets exist only with `--problems-only`", self.report("ns2"))
+        self.assertFalse(res["sheets"]["enabled"])
+        with mock.patch.object(self.ls, "write_video_sheets", side_effect=OSError("read-only")):
+            res = self.run_te("ns3")
+        self.assertIn("no sheets written, reason: write errors (v1: read-only)", self.report("ns3"))
+        self.assertTrue((self.tmp / "ns3" / "per_problem_lag.csv").exists())
+        res = self.run_te("ns4")                                                                        # sheets written: no such line
+        self.assertEqual(res["sheets"]["n"], 2)
+        self.assertNotIn("no sheets written", self.report("ns4"))
+
+    def test_all_problems_skipped_is_not_reported_as_no_problem(self):
+        with mock.patch.object(self.ls, "write_video_sheets", return_value={"n": 0, "dropped": 0, "note": "", "entries": []}):
+            res = self.run_te("ns7")
+        self.assertIn("no sheets written, reason: 2 problems with an event frame, all skipped: no query crop at T-1..T-3 of an involved hypothesis, "
+                      "or no crop at T", self.report("ns7"))
+        self.assertEqual(res["sheets"]["n_problems"], 2)
+
+    def test_stdout_line(self):
+        argv = ["--dataset", str(self.data), "--templates", str(self.tdir), "--max-lag", "3", "--no-plots", "--problems-only", "--no-sheets"]
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            te.main(argv + ["--out", str(self.tmp / "ns5")])
+        self.assertIn("no sheets written, reason: `--no-sheets`", out.getvalue())
+
     def layout(self, pid, queries="involved", n=6):
         crops, emb = objects(SPEC_P)
         probs = [p for p in PROBLEMS_P if p["problem_id"] == pid]
@@ -696,8 +728,9 @@ class SheetsTest(unittest.TestCase):
     def test_no_sheets_and_max_sheets(self):
         r = self.run_te("o_off", sheets=False)
         self.assertFalse((self.tmp / "o_off" / "sheets").exists())
-        self.assertEqual(r["sheets"], {"enabled": False, "dir": "sheets", "n": 0, "dropped": 0, "videos": {}})
-        self.assertIn("Sheets are off", (self.tmp / "o_off" / "report.md").read_text(encoding="utf-8"))
+        self.assertEqual({k: v for k, v in r["sheets"].items() if k != "skip_text"},
+                         {"enabled": False, "off_reason": "`--no-sheets`", "dir": "sheets", "n": 0, "dropped": 0, "videos": {}, "n_problems": 2})
+        self.assertIn("no sheets written, reason: `--no-sheets`", (self.tmp / "o_off" / "report.md").read_text(encoding="utf-8"))
         r = self.run_te("o_cap", max_sheets=1)
         self.assertEqual(sorted(p.name for p in (self.tmp / "o_cap" / "sheets" / "v1").glob("*.jpg")), ["p1.jpg"])
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):

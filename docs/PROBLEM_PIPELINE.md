@@ -57,6 +57,8 @@ Track summary regexes (as specified): `Recall Missed GT ids (due to coverage)\s*
 
 Eval file kinds present in the folder that are not read (anything other than the four kinds above, e.g. `significant_swaps`, `misses`) are not parsed. They are counted over the whole eval folder in `eval_kinds_unused` in `summary.json`, and they do not make an id an eval id.
 
+**Swap entries come in pairs.** The swaps file lists two entries (frame, hypo) per swap event: the last frame where the hypothesis still carries the old GT label (a) and the first frame where it carries the new one (b) (verified on video 787: 18 entries = 9 events, the label changes exactly between a and b). `build_problems` groups the entries per hypothesis, sorts them and pairs them consecutively: one `swap` problem per pair, `frame` = b (the event frame used everywhere downstream: crops, history before it, post-event window from it), `last_old_frame` = a (the crop window of the history reaches back to a when `window_frames` is smaller). An entry a pairs with the next entry b only when the hypothesis has no tracked frame strictly between them (b is the next frame of the hypothesis after a); otherwise a is a lone entry and the pairing goes on from the next entry, so one missing entry shifts no later pair (h173: 705, 713, 714 gives lone 705 and the pair (713, 714)). A lone entry on the tracked frame right after the previous pair's b is the b of a one-frame label (the parser deduplicates the repeated frame) and pairs with that b. A lone entry stays an event with `frame` = that entry, `last_old_frame: null`, a `note` ("lone swap entry (it may be the last old frame or the new-label frame; event frame may be 1 early)"), a warning in `summary.json` (`videos.<id>.warnings`) and the count `swap_problems_unpaired`. A paired swap whose last old frame is before frame 0 (`frame_base`) keeps its event with `last_old_frame: null`, a note, a warning and the separate count `swap_last_old_before_0`. The label check of the track set (docs/FULL_EVAL.md section 3.2.1) confirms or refutes the event frame from the crop labels. A switch is different: T = the first frame of h2 (unchanged, `docs/PROBLEM_REID_V2.md` section 6 item 0).
+
 Eval frames (switch K, swap frame) are shifted by `-frame_base`; an event that becomes negative is dropped with a warning.
 
 A missing file for a video is treated as empty and logged. A parse error in one eval file marks that video as failed in `summary.json` and the other videos continue.
@@ -68,14 +70,16 @@ Output: `<out_dir>/problems/<video_id>/problems.json`, a JSON list of records:
 ```
 {"problem_id": "<video_id>_<type>_<n>", "type": "swap|switch|miss_cov|miss_init|miss_ss|precision",
  "frame": <int or null>, "hypo_ids": [<int>...], "gt_ids": [<int>...],
- "boxes": [{"hypo_id": h, "frame": f, "box": [x, y, w, h]}, ...]}
+ "boxes": [{"hypo_id": h, "frame": f, "box": [x, y, w, h]}, ...],
+ "problems_version": 2, "last_old_frame": <int or null>   (swap only)}
 ```
+`problems_version` 2 (every record): a swap is one problem per (last old frame, first new frame) pair of the swaps file (below); version 1 had one swap problem per swaps-file entry. Downstream steps refuse an older `problems.json` (docs/FULL_EVAL.md section 3.3).
 
 `n` counts from 1 within each type, ordered by (frame, hypo ids, gt ids). Output is deterministic.
 
 | type | source | frame | hypo_ids | gt_ids | boxes |
 |---|---|---|---|---|---|
-| `swap` | `swaps`, one record per (frame, hypo), deduplicated | event frame (0-based) | `[hypo]` | GT of the hypo (association map; may be empty or several) | predicted box of the hypo at the event frame (omitted if absent) |
+| `swap` | `swaps`, one record per consecutive pair of entries of a hypo (see below), deduplicated | event frame b = the first frame with the new label (0-based); `last_old_frame` = a | `[hypo]` | GT of the hypo (association map; may be empty or several) | predicted box of the hypo at b, and at a (`which: last_old`), each omitted if absent |
 | `switch` | `significant_switchs`, one record per (K, gt, h1, h2), deduplicated | K (0-based) | `[h1, h2]` | GT inferred by the rule below (`[]` = unknown; several = ambiguous) | boxes of h1 and h2 at K |
 | `miss_cov`, `miss_init`, `miss_ss` | track summary, one record per missed GT id | null | hypos associated with that GT (may be empty) | `[g]` | first and last frame of each hypo (`which`: `first` / `last`) |
 | `precision` | track summary (both wordings, union), one record per hypo id | null | `[hypo]` | GT of the hypo (may be empty) | first and last frame of the hypo |
@@ -87,14 +91,14 @@ Output: `<out_dir>/problems/<video_id>/problems.json`, a JSON list of records:
 **Miss and precision problems** are written to `problems.json` and `problem_summary.csv` like the others, but **no crops are exported for them** (no event frame). This is unchanged from v0.1 and is an open point: the data owner has not yet decided whether they need crops (section 7, item 4).
 
 Summaries:
-- `<out_dir>/problems/problem_summary.csv`: `video_id, problem_id, type, frame, hypo_ids, gt_ids` (one row per problem; id lists joined with `;`).
-- `<out_dir>/problems/summary.json`: `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts. Id lists: `ids_with_predictions`, `ids_with_eval`, `ids_processed`, `ids_duplicate_prediction`, `ids_eval_without_prediction`, `ids_without_eval`; `videos_missing` (ids whose video was not found under `videos_dir`); per video `crops_skipped` when no crops were written (`videos_dir not set` or `video not found`). Discovery: `tracking_dir` (the folder used), `tracking_layout` (`flat`, `subfolder` prediction file counts), `timing_files_ignored`, `eval_kinds_unused` (eval file count per kind not read by the parsers, e.g. `{"significant_swaps": 1000, "misses": ...}`).
+- `<out_dir>/problems/problem_summary.csv`: `video_id, problem_id, type, frame, last_old_frame, hypo_ids, gt_ids` (one row per problem; id lists joined with `;`).
+- `<out_dir>/problems/summary.json`: `problems_version`, `swap_problems_unpaired`, `swap_last_old_before_0`, `by_type` totals, per-video counts, per-video `label_source_counts` (when crops were written), missing eval files, parse errors, warnings, bad line counts. Id lists: `ids_with_predictions`, `ids_with_eval`, `ids_processed`, `ids_duplicate_prediction`, `ids_eval_without_prediction`, `ids_without_eval`; `videos_missing` (ids whose video was not found under `videos_dir`); per video `crops_skipped` when no crops were written (`videos_dir not set` or `video not found`). Discovery: `tracking_dir` (the folder used), `tracking_layout` (`flat`, `subfolder` prediction file counts), `timing_files_ignored`, `eval_kinds_unused` (eval file count per kind not read by the parsers, e.g. `{"significant_swaps": 1000, "misses": ...}`).
 
 ## 3. Problem crop dataset
 
 Output: `<out_dir>/problem_set/videos/<video_id>/meta.json` and `crops/<problem_id>/<hypo_id>/<frame>.jpg`. Readable by `reid_eval_kit/reid_data` (`load_dataset(<out_dir>/problem_set)`).
 
-**Which problems get crops:** swap and switch only. Each event gives frames `[K-W, K+W]` for every involved hypo id, where W = `window_frames`, using the predicted box from the tracking file. Frames before 0 are skipped.
+**Which problems get crops:** swap and switch only. Each event gives frames `[T-W, T+W]` (a swap: from `last_old_frame` when that is earlier) for every involved hypo id, where W = `window_frames`, using the predicted box from the tracking file. Frames before 0 are skipped.
 
 **Video lookup.** The frames come from `videos_dir`, found by video id (section 1). If `videos_dir` is null, no crops are written and a message is logged (problems.json is still written). If the video of an id is not found, that id gets problems.json and no crops, and it is listed in `videos_missing`; the run does not fail.
 

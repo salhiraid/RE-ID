@@ -142,7 +142,7 @@ class NoAnnotationLabelTest(unittest.TestCase):
         paths = H.make_fixture(cls.tmp / "fx")
         tracking, _ = parse_tracking(H.tracking_text(H.SWITCH_START))
         assoc_text = "({7}, {1,2})\n({8}, {1,2})\n({9}, {3})\n"
-        records, _ = build_problems(H.VID, assoc_text, "10: 7-->8\n", "10 7\n20 13\n", None, tracking)
+        records, _ = build_problems(H.VID, assoc_text, "10: 7-->8\n", "9 7\n10 7\n19 13\n20 13\n", None, tracking)
         problems = number_problems(H.VID, records)
         cls.out = cls.tmp / "out" / "videos" / H.VID
         cls.meta = export_video_crops(H.VID, paths["video"], cls.out, problems, tracking, window=1, crop_size=224,
@@ -179,7 +179,31 @@ class PipelineTest(unittest.TestCase):
             rows = list(csv.DictReader(f))
         self.assertEqual(len(rows), 11)
         self.assertEqual(rows[0]["problem_id"], "101_swap_1")
-        self.assertEqual(json.loads((out / "problems" / "summary.json").read_text())["by_type"]["switch"], 5)
+        summ = json.loads((out / "problems" / "summary.json").read_text())
+        self.assertEqual(summ["by_type"]["switch"], 5)
+        self.assertEqual((summ["problems_version"], summ["swap_problems_unpaired"]), (2, 0))
+        self.assertEqual((rows[0]["frame"], rows[0]["last_old_frame"]), ("10", "9"))
+        sw = next(p for p in json.loads((out / "problems" / H.VID / "problems.json").read_text()) if p["type"] == "swap")
+        self.assertEqual((sw["frame"], sw["last_old_frame"], sw["problems_version"]), (10, 9, 2))
+
+    def test_unpaired_swap_entry_is_a_warning_in_the_summary(self):
+        out = self.tmp / "out"
+        edir = self.paths["algo_root"] / "eval_all" / "all"
+        (edir / f"{H.VID}_vehicle.swaps.txt").write_text('"c.mp4" 9 7\n"c.mp4" 10 7\n"c.mp4" 30 7\n', encoding="utf-8")
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual((s["by_type"]["swap"], s["swap_problems_unpaired"]), (2, 1))
+        self.assertTrue(any("lone entry" in w for w in s["videos"][H.VID]["warnings"]))
+        self.assertEqual(s["swap_last_old_before_0"], 0)
+
+    def test_paired_swap_before_frame_zero_is_not_counted_as_unpaired(self):
+        out = self.tmp / "out"
+        edir = self.paths["algo_root"] / "eval_all" / "all"
+        (edir / f"{H.VID}_vehicle.swaps.txt").write_text('"c.mp4" 0 7\n"c.mp4" 1 7\n', encoding="utf-8")
+        cfg = H.write_config(self.tmp / "cfg.yaml", self.paths, out, frame_base=1)
+        s = run(load_config(cfg, dry_run=True), cfg)
+        self.assertEqual((s["by_type"]["swap"], s["swap_problems_unpaired"], s["swap_last_old_before_0"]), (1, 0, 1))
+        self.assertTrue(any("before 0" in w for w in s["videos"][H.VID]["warnings"]))
 
     def test_tracking_dir_wins_and_eval_all_can_be_the_all_folder(self):
         out = self.tmp / "out"

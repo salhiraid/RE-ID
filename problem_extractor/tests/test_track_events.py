@@ -9,7 +9,8 @@ from pathlib import Path
 import yaml
 
 from problem_extractor.inputs import load_config
-from problem_extractor.track_dataset import events_of, crop_events, label_runs, run
+from problem_extractor import event_check
+from problem_extractor.track_dataset import events_of, crop_events, label_runs, refresh_events, run, stale_videos
 
 from . import helpers as H
 
@@ -21,12 +22,14 @@ BOX = {1: lambda f: (100, 100, 60, 60), 2: lambda f: (300 + 10 * f, 100, 60, 60)
 FRAMES = {1: range(0, 12), 2: [f for f in range(0, 12) if f != 4], 3: range(3, 9), 4: [6]}
 ANN = {"7": (1, range(0, 6)), "8": (1, range(6, 12)), "9": (2, range(0, 12))}
 PROBLEMS = [
-    {"problem_id": "101_swap_1", "type": "swap", "frame": 6, "hypo_ids": [1], "gt_ids": [7, 8], "boxes": []},
+    {"problem_id": "101_swap_1", "type": "swap", "frame": 6, "last_old_frame": 5, "hypo_ids": [1], "gt_ids": [7, 8], "boxes": []},
     {"problem_id": "101_switch_1", "type": "switch", "frame": 3, "hypo_ids": [2, 3], "gt_ids": [9], "boxes": []},
     {"problem_id": "101_switch_2", "type": "switch", "frame": None, "hypo_ids": [2, 5], "gt_ids": [9], "boxes": [],
      "note": "switch hypo 5 has no box"},
     {"problem_id": "101_miss_cov_1", "type": "miss_cov", "frame": None, "hypo_ids": [], "gt_ids": [4], "boxes": []},
 ]
+for _p in PROBLEMS:
+    _p["problems_version"] = 2
 
 
 def crops(labels):
@@ -225,6 +228,84 @@ class TrackEventsTest(unittest.TestCase):
     def test_missing_problems_json_gives_an_empty_list_and_no_events(self):
         self.assertEqual(self.meta_nop["problems"], [])
         self.assertTrue(all(c["events"] == [] for t in self.meta_nop["tracks"] for c in t["crops"]))
+
+    def test_event_check_of_a_swap_and_of_the_switches(self):
+        by_id = {p["problem_id"]: p for p in self.meta["problems"]}
+        sw = by_id["101_swap_1"]
+        self.assertEqual(sw["last_old_frame"], 5)
+        self.assertEqual(sw["event_check"], {"label_before": "7", "frame_before": 5, "label_after": "8", "frame_after": 6, "status": "label_change"})
+        # switch_1: h2 (GT 9) before T = 3 is frame 2, h3 (no annotation) is unlabelled
+        self.assertEqual(by_id["101_switch_1"]["event_check"]["status"], "unlabelled")
+        self.assertEqual(by_id["101_switch_1"]["event_check"]["label_h1_before"], "9")
+        self.assertNotIn("event_check", by_id["101_switch_2"])           # no event frame
+        self.assertEqual(self.meta["problems_version"], 2)
+        s = json.loads((self.root / "summary.json").read_text())
+        self.assertEqual(s["problems_version"], 2)
+        self.assertEqual(s["event_check"]["swap"], {"n": 1, "label_change": 1, "no_change": 0, "unlabelled": 0, "no_check": 0, "no_change_ids": []})
+        self.assertEqual((s["event_check"]["switch"]["n"], s["event_check"]["switch"]["unlabelled"]), (1, 1))
+        self.assertEqual(s["videos"]["101"]["event_check"], s["event_check"])
+
+    def test_event_check_without_a_label_change(self):
+        crops = {1: [(4, "7"), (5, "7"), (6, "7"), (7, "7")]}
+        p = {"type": "swap", "frame": 6, "hypo_ids": [1], "problem_id": "x"}
+        self.assertEqual(event_check.check_event(p, lambda h: crops.get(h, []))["status"], "no_change")
+        self.assertEqual(event_check.check_event({**p, "frame": 4}, lambda h: crops.get(h, []))["status"], "unlabelled")   # nothing before T
+        c = event_check.counts([{**p, "event_check": {"status": "no_change"}}, {**p, "problem_id": "y"}])["swap"]
+        self.assertEqual((c["n"], c["no_change"], c["no_check"], c["no_change_ids"]), (2, 1, 1, ["x"]))
+        self.assertIn("events whose labels do not change at T: 1 (x); 1 swap problems have no event_check",
+                      event_check.no_change_line([{**p, "event_check": {"status": "no_change"}}, {**p, "problem_id": "y"}]))
+
+    def tree(self, root):
+        """crop files (bytes) of a track set"""
+        return {str(f.relative_to(root)): f.read_bytes() for f in sorted(root.rglob("*.jpg"))}
+
+    def problems_dir(self, name, problems):
+        pj = self.tmp / f"{name}_problems" / "101" / "problems.json"
+        pj.parent.mkdir(parents=True, exist_ok=True)
+        pj.write_text(json.dumps(problems), encoding="utf-8")
+        return pj
+
+    def test_refresh_events_rewrites_only_events_problems_and_summary(self):
+        # a track set built with the swap at the last old frame (5), as before problems_version 2 (stamped here so that it builds)
+        old = [{**p, "frame": 5, "last_old_frame": None} if p["type"] == "swap" else dict(p) for p in PROBLEMS]
+        pj = self.problems_dir("refresh", old)
+        root, _ = self.build("refresh", problems_dir=str(pj.parent.parent))
+        mp = root / "videos" / "101" / "meta.json"
+        before = json.loads(mp.read_text())
+        files = self.tree(root)
+        (root / "template.npz").write_bytes(b"template bytes")           # stands for a template: never touched
+        c4 = lambda m: next(c for t in m["tracks"] if t["track_id"] == "1_s1" for c in t["crops"] if c["frame"] == 4)
+        self.assertEqual([(e["event_frame"], e["offset"]) for e in c4(before)["events"]], [(5, -1)])
+        del before["problems_version"]                                    # what an old track set looks like
+        mp.write_text(json.dumps(before), encoding="utf-8")
+        self.assertEqual(stale_videos(root), ["101"])
+        pj.write_text(json.dumps([{k: v for k, v in p.items() if k != "problems_version"} for p in PROBLEMS]), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "problems_version 2"):    # problems.json not regenerated yet
+            refresh_events(load_config(self.tmp / "refresh.yaml"))
+        self.assertEqual(json.loads(mp.read_text()), before)              # nothing written
+        pj.write_text(json.dumps(PROBLEMS), encoding="utf-8")
+        s = refresh_events(load_config(self.tmp / "refresh.yaml"))
+        after = json.loads(mp.read_text())
+        self.assertEqual(self.tree(root), files)                          # crops byte-identical
+        self.assertEqual((root / "template.npz").read_bytes(), b"template bytes")
+        strip = lambda m: [{k: v for k, v in c.items() if k != "events"} for t in m["tracks"] for c in t["crops"]]
+        self.assertEqual(strip(after), strip(before))                     # only the events of the crops changed
+        self.assertEqual({k: v for k, v in after.items() if k not in ("problems", "problems_version", "tracks")},
+                         {k: v for k, v in before.items() if k not in ("problems", "problems_version", "tracks")})
+        self.assertEqual([(t["track_id"], t["identity_id"], t["tracklet_id"]) for t in after["tracks"]],
+                         [(t["track_id"], t["identity_id"], t["tracklet_id"]) for t in before["tracks"]])
+        sw = {p["problem_id"]: p for p in after["problems"]}["101_swap_1"]
+        self.assertEqual((sw["frame"], sw["last_old_frame"], sw["event_check"]["status"]), (6, 5, "label_change"))
+        self.assertEqual([(e["event_frame"], e["offset"]) for e in c4(after)["events"]], [(6, -2)])
+        self.assertEqual((after["problems_version"], stale_videos(root)), (2, []))
+        self.assertEqual(s["event_check"]["swap"]["label_change"], 1)
+        self.assertEqual(json.loads((root / "summary.json").read_text())["problems_version"], 2)
+        self.assertFalse((root / "videos" / "101" / "meta.json.tmp").exists())
+
+    def test_building_from_an_old_problems_json_is_refused(self):
+        pj = self.problems_dir("oldprob", [{k: v for k, v in p.items() if k != "problems_version"} for p in PROBLEMS])
+        with self.assertRaisesRegex(SystemExit, "python -m problem_extractor --config"):
+            self.build("oldprob", problems_dir=str(pj.parent.parent))
 
 
 class ResumeTest(unittest.TestCase):

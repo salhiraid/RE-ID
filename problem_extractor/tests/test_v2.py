@@ -40,7 +40,7 @@ class SwapParseTest(unittest.TestCase):
 
     def test_example_file_has_18_records(self):
         self.assertTrue(REPO_SWAPS.is_file(), f"missing {REPO_SWAPS}")
-        self.assertEqual(len(parse_swaps(REPO_SWAPS.read_text(encoding="utf-8"))), 18)
+        self.assertEqual(len(parse_swaps(REPO_SWAPS.read_text(encoding="utf-8"))), 18)   # entries: two per event (last old, first new)
 
 
 class Tracking107Test(unittest.TestCase):

@@ -21,7 +21,7 @@ BOXES = {7: (100, 100, 50, 60), 8: (300, 150, 60, 80), 9: (0, 0, 50, 50), 10: (3
 
 ASSOC = "({7}, {1})\n({8}, {2})\n({9}, {3})\n({10}, {4})\n({11}, {5,6})\n({8}, {})\nnot a pair\n"
 SWITCHES = "10: 7-->8\n20: 7-->11\n30: 9-->12\n40: 12-->13\n50: 10-->7\n10: 7-->8\n"
-SWAPS = '% swap list\n"clip_101.mp4" 10 7\n"clip_101.mp4" 10 7\n'
+SWAPS = '% swap list\n"clip_101.mp4" 9 7\n"clip_101.mp4" 10 7\n"clip_101.mp4" 10 7\n'   # last old frame 9, first new frame 10 (listed twice: dedupe)
 TRACK = ("Recall Missed GT ids (due to coverage) : 3;4\n"
          "Recall Missed GT ids (due to late init) : \n"
          "Recall Missed GT ids (due to Switch/Swap) : 5\n"

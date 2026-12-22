@@ -22,7 +22,7 @@ description: Find and read the results of the full-dataset evaluation (kit repor
 <work>/temporal/<m>/report.md                           lag table (lags 1..60), d-bin table, totals per set
 <work>/temporal/<m>/per_lag.csv, per_dbin.csv, per_cell.csv, per_video.csv, metrics.json, plots/   see full-eval-temporal
 <work>/temporal_problems/<m>/report.md, per_problem_lag.csv   problems-only mode: lag table per type (swap, switch), one row per query
-<work>/recovery/<m>/report.md, per_query.csv, per_problem.csv, sheets/<video>/<problem>.jpg   post-event re-link: corrected / harmed vs the tracker (see full-eval-recovery)
+<work>/recovery/<m>/report.md, per_query.csv, per_problem.csv, sheets/<video>/<problem>.jpg   post-event re-link: corrected / harmed vs the tracker (see full-eval-recovery); also gallery.csv, threshold_fused.csv, plots/lambda_sweep.png (pixel-distance variants dist / fused) and correctability/ (what re-ID can and cannot correct: correctability.csv, plots/, examples/*.jpg); the report starts with the accuracy-of-correction block, `problem_outcomes.csv` lists every problem with outcome, reason, sheet path, `plots/keypoints.png` + report section Keypoints; with `--recovery-direction history_query` the inverse (history = query), with `both` the subfolders `post_query/` and `history_query/` plus a comparison report.md
 <out_dir>/track_set/videos/<video>/meta.json            every crop: label, keypoints, position, events
 <out_dir>/problems/<video>/problems.json                the problem list
 ```
@@ -50,3 +50,10 @@ print(m["n_crops"], m["n_tracks"], len(m["problems"]))
 print([c["events"] for t in m["tracks"] for c in t["crops"] if c["events"]][:2])
 PY
 ```
+
+## Event check line
+
+The event, temporal (problems-only) and recovery reports have a line `Check from the labels: events whose labels do not change at T: n (ids ...)`
+(swap problems whose GT label does not change at T; they are still scored). The same counts are in `<out_dir>/track_set/summary.json` (`event_check`) and
+printed by the `tracks` step. A swap sheet shows `T=<first new frame> (last old frame <a>)`; history and post-event identities differ for a swap.
+`N swap problems have no event_check` = a track set from before `problems_version` 2: migrate (`full-eval-run`, "Old track set").

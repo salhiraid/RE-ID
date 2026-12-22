@@ -39,7 +39,7 @@ Dry run first (writes `problems.json` and summaries only, no crops):
 ```bash
 .venv/bin/python -m problem_extractor --config /tmp/pe_run.yaml --dry_run
 ```
-Expected on the example: `problems=31 by_type={'swap': 18, 'switch': 5, 'miss_cov': 2, 'miss_init': 0, 'miss_ss': 2, 'precision': 4}`.
+Expected on the example: `problems=22 by_type={'swap': 9, 'switch': 5, 'miss_cov': 2, 'miss_init': 0, 'miss_ss': 2, 'precision': 4}`.
 Switch problems get frames and crops (see the switch rule under Definitions).
 
 Full run (writes crops and `problem_set_v2/videos/<id>/meta.json`):

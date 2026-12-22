@@ -42,6 +42,25 @@ Last line of the run: `[events] done: ... scope=minus_own queries=.. scored=.. t
 The `recovery` step prints `[recovery] done: tracker_acc=.. reid_top1=.. corrected=.. harmed=.. net=.. n_scored=..`. The temporal step prints `[temporal] done: cross_track auc_lag1=.. top1_lag1=.. auc_lag60=.. top1_lag60=.. (gated top-1, diagnostic: ...)` (ungated is the headline).
 Then read the results with `full-eval-results`.
 
+## Old track set (built before `problems_version` 2): refresh the events, no new crops
+
+Symptom: `full_eval` stops with "track set ... written before problems_version 2" (or a swap sheet shows the same prediction id and GT before and
+after the event). The swap problems were one per swaps-file entry (the "last old frame" ones have no label change at T). Crops and templates stay valid;
+only the events change. Same config yaml, `<work>` and `<model>__<preproc>` as the original run:
+
+```bash
+git pull
+python -m problem_extractor --config <yaml> --dry_run               # 1. new problems.json (writes <out_dir>/problems; with problems_dir set, copy it there)
+python -m problem_extractor.track_dataset --config <yaml> --refresh-events   # 2. events / problems / summary of every meta.json; prints the event_check counts
+rm -rf <work>/events/<model>__<preproc> <work>/temporal/<model>__<preproc> <work>/temporal_problems/<model>__<preproc> <work>/recovery/<model>__<preproc>   # 3. per model
+python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <model> --work <work> --device cuda \
+  --steps events temporal recovery [--temporal-problems-only]       # 4. templates, split and kit results are reused
+```
+Step 2 can also be `full_eval ... --refresh-events` (it refreshes first and lists the old report folders; it does not delete them, so do
+step 3 before the steps run). A step whose old report exists after a refresh stops with `track set changed since this report: delete <dir> and rerun`. Check the printed line
+`swap events: N, label change confirmed: N, no change: 0, unlabelled: ..`: `no change` lists swap problems whose labels do not change at T.
+Details: `docs/FULL_EVAL.md` section 3.3.
+
 ## Failures
 
 | symptom | fix |

@@ -87,10 +87,16 @@ def keypoint_meta(p: Pred) -> Optional[dict]:
     return {"n_total": N_KEYPOINTS, "n_visible": len(idx), "visible": list(p.visible), "visible_indices": idx}
 
 
+def history_lo(p: dict, window: int) -> int:
+    """First frame of the history window of a swap / switch problem: T - window, or the last old frame of a swap when it is earlier."""
+    a = p.get("last_old_frame")
+    return p["frame"] - window if a is None else min(p["frame"] - window, a)
+
+
 def plan_requests(problems: List[dict], tracking: TrackBoxes, window: int,
                   candidates: bool) -> Dict[Tuple[str, int, int], dict]:
     """(problem_id, track id, frame) -> {kind, role, event}. History: frames [T-window, T+window] with a box, for each
-    involved hypo. Candidates: every other track with a box at T (one frame)."""
+    involved hypo (a swap's history also reaches back to its last old frame). Candidates: every other track with a box at T (one frame)."""
     reqs: Dict[Tuple[str, int, int], dict] = {}
     for p in problems:
         if p["type"] not in CROP_TYPES or p["frame"] is None:   # a switch whose h2 has no box has no event frame
@@ -98,7 +104,7 @@ def plan_requests(problems: List[dict], tracking: TrackBoxes, window: int,
         pid, ev = p["problem_id"], p["frame"]
         involved = sorted(set(p["hypo_ids"]))
         for h in involved:
-            for f in range(max(0, ev - window), ev + window + 1):
+            for f in range(max(0, history_lo(p, window)), ev + window + 1):
                 if f in tracking.get(h, {}):
                     reqs[(pid, h, f)] = {"kind": "history", "role": "event" if f == ev else "window", "event": ev}
         if candidates:

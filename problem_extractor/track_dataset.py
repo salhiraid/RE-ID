@@ -9,7 +9,9 @@ meta.json has "track_set_version" 2, "window_frames" (the event window of the hi
 site-level variants from pooling crops of different videos). With resume (config key or --resume) an existing track_set is
 kept, a video with a meta.json is skipped, and any other video is rebuilt in place; summary.json is rebuilt from all meta.json.
 Each crop lists the swap/switch problems it belongs to (events) and meta.json lists the problems of the video, with the
-history of each involved hypothesis (docs/FULL_EVAL.md section 3).
+history of each involved hypothesis and an event_check of the labels (problem_extractor.event_check), and "problems_version".
+--refresh-events rewrites only events / problems / summary of an existing track set from the current problems.json
+(docs/FULL_EVAL.md section 3.3). See docs/FULL_EVAL.md section 3.
 A box is rejected (listed in rejected_crops, not a crop) when it is smaller than min_box_px or cut by the image edge,
 or when its frame is not in the video. Labels: annotation id by IoU >= 0.5 at the same frame (problem_extractor.annotations);
 the track identity is the most frequent crop label. Position: calibration/<id>.xml (MESTA) projects the ground point of
@@ -34,10 +36,12 @@ from dataset_generator.calib import CalibrationError, Parameters, Plane, load_ca
 from dataset_generator.geometry import ground_fraction, ground_point_px, is_cut_by_edge, letterbox_crop
 
 from .annotations import annotation_id, load_annotations
-from .crops import CROP_TYPES, JPEG_QUALITY, kalman_box, keypoint_meta, lost_frames, track_identity
+from . import event_check
+from .crops import CROP_TYPES, JPEG_QUALITY, history_lo, kalman_box, keypoint_meta, lost_frames, track_identity
 from .inputs import find_tracking_file, find_video, load_config, tracking_folder, tracking_index, video_index
 from .parsers import Pred, parse_tracking, read_text
 from .pipeline import check_out_dir
+from .problems import PROBLEMS_VERSION
 
 log = logging.getLogger("problem_extractor")
 DEFAULT_FRACTIONS = {"verge": 0.25, "central": 0.5}  # used only with ground_convention: alternative
@@ -134,29 +138,47 @@ def events_of(h: int, frame: int, index, window: int) -> List[dict]:
     """The events of one crop: role history inside the window of a problem of h, role candidate at T for other hypotheses."""
     by_hypo, by_frame = index
     ev = [{"problem_id": p["problem_id"], "type": p["type"], "role": "history", "event_frame": p["frame"],
-           "offset": frame - p["frame"]} for p in by_hypo.get(h, []) if abs(frame - p["frame"]) <= window]
+           "offset": frame - p["frame"]} for p in by_hypo.get(h, [])
+          if history_lo(p, window) <= frame <= p["frame"] + window]
     ev += [{"problem_id": p["problem_id"], "type": p["type"], "role": "candidate", "event_frame": p["frame"],
             "offset": 0} for p in by_frame.get(frame, []) if h not in p["hypo_ids"]]
     return ev
 
 
-def video_problems(problems: List[dict], tracking: Dict[int, Dict[int, Pred]], window: int) -> List[dict]:
-    """The problems of the video for meta.json; swap / switch with a frame get the history of each involved hypothesis."""
+def label_boxes(problems: List[dict], tracking: Dict[int, Dict[int, Pred]], anns: dict) -> Dict[int, List[Tuple[int, Optional[str]]]]:
+    """hypothesis -> [(frame, annotation id by IoU >= 0.5 or None)] over ALL its tracked boxes (also those too small / cut by the edge, which
+    have no crop: the label only needs the annotation), for the hypotheses of the swap / switch problems with a frame."""
+    hyp = {h for p in problems if p["type"] in CROP_TYPES and p["frame"] is not None for h in p["hypo_ids"]}
+    return {h: [(f, annotation_id(anns, f, (b.x, b.y, b.w, b.h))) for f, b in sorted(tracking.get(h, {}).items())] for h in hyp}
+
+
+def video_problems(problems: List[dict], tracking: Dict[int, Dict[int, Pred]], window: int,
+                   crops_of: Optional[Dict[int, list]] = None) -> List[dict]:
+    """The problems of the video for meta.json; swap / switch with a frame get the history of each involved hypothesis
+    and the event_check of the labels (crops_of = label_boxes)."""
     out = []
     for p in problems:
         e = {k: p[k] for k in ("problem_id", "type", "frame", "hypo_ids", "gt_ids")}
         e["note"] = p.get("note")
+        if p["type"] == "swap":
+            e["last_old_frame"] = p.get("last_old_frame")
         if p["type"] in CROP_TYPES and p["frame"] is not None:
-            t, hist = p["frame"], {}
+            t, lo, hist = p["frame"], history_lo(p, window), {}
             for h in p["hypo_ids"]:
                 track = tracking.get(h, {})
                 frames = sorted(track)
                 hist[str(h)] = {"kalman_pred_box": kalman_box(track, frames, t),
-                                "lost_frames": lost_frames(frames, t - window, t + window),
-                                "frames_with_box": [f for f in frames if t - window <= f <= t + window]}
+                                "lost_frames": lost_frames(frames, lo, t + window),
+                                "frames_with_box": [f for f in frames if lo <= f <= t + window]}
             e["history"] = hist
+            if crops_of is not None:
+                e["event_check"] = event_check.check_event(p, lambda h: crops_of.get(h, []))
         out.append(e)
     return out
+
+
+REFRESH_HINT = "python -m problem_extractor.track_dataset --config <config.yaml> --refresh-events"
+PROBLEMS_HINT = "python -m problem_extractor --config <config.yaml> --dry_run"
 
 
 def load_problems(problems_dir: Path, vid: str) -> List[dict]:
@@ -164,7 +186,11 @@ def load_problems(problems_dir: Path, vid: str) -> List[dict]:
     if not path.is_file():
         log.warning("%s: no %s; no events and an empty problems list for this video", vid, path)
         return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    problems = json.loads(path.read_text(encoding="utf-8"))
+    if any(p.get("problems_version") != PROBLEMS_VERSION for p in problems):
+        raise SystemExit(f"{path} is not problems_version {PROBLEMS_VERSION} (a swap was one problem per swaps-file entry, "
+                         f"two per event). Regenerate it first: {PROBLEMS_HINT} (rewrites <out_dir>/problems/<id>/problems.json)")
+    return problems
 
 
 def build_video(vid: str, video_file: Path, tracking: dict, anns: dict, occ: dict, cal_path: Optional[Path],
@@ -261,7 +287,8 @@ def build_video(vid: str, video_file: Path, tracking: dict, anns: dict, occ: dic
     return {
         "video_id": vid, "site": vid, "track_set_version": 2, "window_frames": window, "split_mixed_tracks": split, "n_hypotheses": len(kept),
         "n_split_hypotheses": n_split, "n_crops": sum(len(t["crops"]) for t in tracks), "n_tracks": len(tracks),
-        "tracks": tracks, "problems": video_problems(problems, tracking, window),
+        "tracks": tracks, "problems_version": PROBLEMS_VERSION,
+        "problems": video_problems(problems, tracking, window, label_boxes(problems, tracking, anns)),
         "label_source_counts": dict(labels), "rejected_crops": rejected,
         "calibration": {"available": cal is not None, "file": str(cal_path) if cal is not None else None,
                         "road_side": cal.road_side if cal is not None else None,
@@ -322,30 +349,104 @@ def run(cfg: dict) -> dict:
         tmp = root / "videos" / vid / "meta.json.tmp"  # meta.json marks a finished video: never leave it half written
         tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
         tmp.replace(root / "videos" / vid / "meta.json")
-    for mp in sorted((root / "videos").glob("*/meta.json")):  # every finished video, also those of an earlier resumed run
+    return write_summary(root, summary)
+
+
+def write_summary(root: Path, summary: dict) -> dict:
+    """Rebuild summary.json from every finished video (meta.json), also those of an earlier resumed run."""
+    ec = event_check.counts([])
+    for mp in sorted((root / "videos").glob("*/meta.json")):
         m = json.loads(mp.read_text(encoding="utf-8"))
+        vc = event_check.counts(m["problems"])
+        ec = event_check.merge(ec, vc)
         summary["videos"][m["video_id"]] = {
             "n_crops": m["n_crops"], "n_tracks": m["n_tracks"], "n_hypotheses": m["n_hypotheses"],
             "n_split_hypotheses": m["n_split_hypotheses"], "n_problems": len(m["problems"]),
-            "calibration_available": m["calibration"]["available"], "bad_tracking_lines": m.get("bad_tracking_lines")}
+            "calibration_available": m["calibration"]["available"], "bad_tracking_lines": m.get("bad_tracking_lines"),
+            "event_check": vc}
     summary["n_crops"] = sum(v["n_crops"] for v in summary["videos"].values())
     summary["n_tracks"] = sum(v["n_tracks"] for v in summary["videos"].values())
+    summary["problems_version"] = PROBLEMS_VERSION
+    summary["event_check"] = ec
     root.mkdir(parents=True, exist_ok=True)
     (root / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
+
+
+def stale_videos(root: Path) -> List[str]:
+    """Videos of a track set whose meta.json was not written with the current problems_version."""
+    return [mp.parent.name for mp in sorted((root / "videos").glob("*/meta.json"))
+            if json.loads(mp.read_text(encoding="utf-8")).get("problems_version") != PROBLEMS_VERSION]
+
+
+def refresh_events(cfg: dict) -> dict:
+    """Rewrite events (of every crop), problems (history, event_check) and the summary of an existing track set from the
+    current problems.json, the tracking files and the annotations (config as for the build). crops/, tracks, crop_uid and identities are not touched, so the templates
+    stay valid. meta.json is replaced atomically, video by video."""
+    out = Path(cfg["out_dir"]).resolve()
+    check_out_dir(out)
+    root = out / "track_set"
+    metas = sorted((root / "videos").glob("*/meta.json"))
+    if not metas:
+        raise SystemExit(f"{root} has no videos/*/meta.json: nothing to refresh")
+    index = tracking_index(tracking_folder(cfg))
+    problems_dir = Path(cfg["problems_dir"]).resolve() if cfg.get("problems_dir") else out / "problems"
+    ann_dir = Path(cfg["annotation_dir"]).resolve() if cfg.get("annotation_dir") else None   # labels of the event check, as in the build
+    jobs = []
+    for mp in metas:   # check everything before the first write
+        vid = mp.parent.name
+        tf = find_tracking_file(index, vid)
+        if tf is None:
+            raise SystemExit(f"{vid}: no tracking file; cannot refresh (config tracking folder / frame_base as for the track set)")
+        if not (problems_dir / vid / "problems.json").is_file():
+            raise SystemExit(f"{vid}: no {problems_dir / vid / 'problems.json'}; regenerate the problems first: {PROBLEMS_HINT}")
+        jobs.append((mp, vid, tf, load_problems(problems_dir, vid)))
+    n_events = 0
+    for mp, vid, tf, problems in jobs:
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        tracking, _ = parse_tracking(read_text(tf) or "", cfg["frame_base"])
+        anns = (load_annotations(ann_dir / f"{vid}.xml") if ann_dir else None) or {}
+        window = int(meta["window_frames"])
+        ev_index = crop_events(problems, window)
+        for tr in meta["tracks"]:
+            for c in tr["crops"]:
+                c["events"] = events_of(tr["hypo_id"], c["frame"], ev_index, window)
+                n_events += len(c["events"])
+        meta["problems"] = video_problems(problems, tracking, window, label_boxes(problems, tracking, anns))
+        meta["problems_version"] = PROBLEMS_VERSION
+        tmp = mp.with_name("meta.json.tmp")
+        tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        tmp.replace(mp)
+        log.info("%s: events refreshed (%d problems)", vid, len(meta["problems"]))
+    summary = {"videos": {}, "missing_video": [], "errors": {}, "no_tracking": []}
+    old = root / "summary.json"
+    if old.is_file():   # keep what a refresh does not recompute
+        prev = json.loads(old.read_text(encoding="utf-8"))
+        summary.update({k: prev[k] for k in ("missing_video", "errors", "no_tracking") if k in prev})
+    return write_summary(root, summary)
+
+
+def counts_line(s: dict) -> str:
+    return event_check.counts_lines(s["event_check"])
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="problem_extractor.track_dataset")
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--resume", action="store_true", help="keep an existing track_set; skip videos that have a meta.json")
+    ap.add_argument("--refresh-events", action="store_true",
+                    help="rewrite only events / problems / summary of an existing track_set from the current problems.json "
+                         "(crops, tracks and templates stay valid)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
     cfg = load_config(args.config)
     cfg["resume"] = cfg["resume"] or args.resume
-    s = run(cfg)
+    s = refresh_events(cfg) if args.refresh_events else run(cfg)
     print(f"videos={len(s['videos'])} tracks={s['n_tracks']} crops={s['n_crops']} "
           f"errors={len(s['errors'])} out={Path(cfg['out_dir']).resolve() / 'track_set'}")
+    print(counts_line(s))
+    for pid in s["event_check"]["swap"]["no_change_ids"]:
+        print(f"swap without label change at T: {pid}")
     return 0
 
 

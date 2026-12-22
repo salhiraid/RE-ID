@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from . import reid_problem  # noqa: F401  (puts the eval kit on sys.path)
+from .event_check import t_text
 from .annotations import AnnBoxes, load_annotations
 from .inputs import find_video
 from reid_eval.matches import BG, GREEN, GREY, INK, ORANGE, RED, _put, _Tiles  # noqa: E402
@@ -77,7 +78,7 @@ def sheet_layout(prob: dict, gallery: Sequence, hypo_crops: Dict[int, list], emb
     gal = sorted(gallery, key=lambda c: (c.hypo, c.crop_uid))                       # base order; ties of top-1: the first column
     G = np.stack([unit(emb[c.crop_uid]) for c in gal]) if gal else np.zeros((0, 1), np.float32)
     layout = {
-        "header": [f"video {video}   problem {prob['problem_id']}   type {prob['type']}   T={T}",
+        "header": [f"video {video}   problem {prob['problem_id']}   type {prob['type']}   {t_text(prob)}",
                    f"hypotheses (prediction ids) {prob['hypo_ids']}   problem GT ids {prob['gt_ids']}   queries: {queries_mode}   "
                    f"model: {model}   lags 1..{max_lag}, {n_queries} queries per hypothesis"],
         "note": note,

@@ -1,8 +1,8 @@
 # Full-dataset evaluation with the eval kit, plus swap/switch event evaluation
 
-**Status:** v0.8 contract. Scope: `problem_extractor/track_dataset.py` (events in the metadata),
+**Status:** v0.10 contract (4c: v0.9 = window identity / false links / headline split, v0.10 = distance factor and correctability). Scope: `problem_extractor/track_dataset.py` (events in the metadata),
 `problem_extractor/event_eval.py` (event evaluation from templates), `problem_extractor/temporal_eval.py` (lag evaluation, section 4b) with `problem_extractor/lag_sheets.py` (section 4b.2),
-`problem_extractor/recovery_eval.py` (post-event recovery evaluation, section 4c) with `problem_extractor/recovery_sheets.py`,
+`problem_extractor/recovery_eval.py` (post-event recovery evaluation, section 4c) with `problem_extractor/recovery_sheets.py` and `problem_extractor/correctability.py` (4c.3),
 `problem_extractor/full_eval.py` (one command).
 Builds on `docs/PROBLEM_REID_V2.md` (formats, labels, switch rule) and `reid_eval_kit/` (templates, split, evaluation).
 
@@ -23,7 +23,7 @@ Nothing is encoded twice: the problem crops of `problem_set_v2` are not needed f
 ```
 python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <name> --work <dir> \
     [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
-    [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--temporal-problems-only [--temporal-queries involved|all]]
+    [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--temporal-problems-only [--temporal-queries involved|all]] [--refresh-events]
 ```
 
 Steps, in order. A step whose output exists is skipped (a message says so); nothing is ever deleted or overwritten.
@@ -75,22 +75,77 @@ stop and report instead of changing the kit.
 ### 3.2 Events
 
 Per crop, new field `events`: list of `{"problem_id", "type", "role", "event_frame", "offset"}`, where
-- `role: "history"` when the crop's hypothesis is in the problem's `hypo_ids` and `event_frame - window <= frame <= event_frame + window`
-  (`offset = frame - event_frame`);
+- `role: "history"` when the crop's hypothesis is in the problem's `hypo_ids` and `first <= frame <= event_frame + window`, where
+  `first = event_frame - window`, or the problem's `last_old_frame` when that is earlier (a swap's history always reaches back to its last
+  old frame; `offset = frame - event_frame`);
 - `role: "candidate"` when `frame == event_frame` and the hypothesis is **not** in `hypo_ids`.
 Problems with `frame: null` (a switch whose h2 has no box) have no crop events but stay in the list below.
 
 Video level, new field `problems`: one entry per problem of `problems.json`:
 ```json
-{"problem_id": "787_swap_1", "type": "swap", "frame": 265, "hypo_ids": [58, 63], "gt_ids": [26],
+{"problem_id": "787_swap_1", "type": "swap", "frame": 282, "last_old_frame": 265, "hypo_ids": [58], "gt_ids": [26, 34],
  "note": null,
- "history": {"58": {"kalman_pred_box": [x, y, w, h] | null, "lost_frames": [..], "frames_with_box": [..]}}}
+ "history": {"58": {"kalman_pred_box": [x, y, w, h] | null, "lost_frames": [..], "frames_with_box": [..]}},
+ "event_check": {"label_before": "34", "frame_before": 265, "label_after": "26", "frame_after": 282, "status": "label_change"}}
 ```
-`history[h]` covers frames in `[T-window, T+window]`: `frames_with_box` = tracking frames with a box (before the crop
+`last_old_frame` is only on swaps (null for a lone swaps-file entry, docs/PROBLEM_PIPELINE.md section 2); `event_check` only on swap /
+switch problems with a frame (section 3.2.1). `meta.json` also has `problems_version` (2; section 3.3).
+`history[h]` covers frames in `[T-window, T+window]` (a swap: from `last_old_frame` when that is earlier): `frames_with_box` = tracking frames with a box (before the crop
 rejection of too_small / cut_by_edge), `lost_frames` = frames in the window with no box, between the first and last box of `h`
 (any gap), `kalman_pred_box` = `crops.kalman_box(track, frames, T)` on the full tracking of `h` (existing function, motion rule of
 `docs/PROBLEM_REID_V2.md` section 4 item 3). Other problem types (`miss_*`, `precision`) are copied with `frame`, `hypo_ids`,
 `gt_ids` and no `history` (they are not evaluated here, only listed).
+
+### 3.2.1 Event check from the labels (`event_check.py`)
+
+A swap is an event where the GT label of the hypothesis changes: T = the first frame with the new label (the swaps file lists the last old
+frame and the first new frame as two entries; `problems.py` pairs them, `last_old_frame` = the first). `track_dataset` checks this on the
+crop labels and writes `event_check` into each swap / switch problem of `meta.json`:
+
+| type | fields | `status` |
+|---|---|---|
+| swap | `label_before` (label of the last labelled crop of the hypothesis before T, with `frame_before`), `label_after` (first labelled crop at / after T, `frame_after`) | `label_change`, `no_change` (the labels do not change at T: the event is not a swap by the labels; a shift of T would show up here), `unlabelled` |
+| switch | `label_h1_before` (last labelled crop of h1 before T), `label_h2_after` (first labelled crop of h2 at / after T) | `same_gt`, `different_gt` (informational: a switch is the tracker starting a new hypothesis for the same vehicle), `unlabelled` |
+
+The counts go to `track_set/summary.json` (`event_check`, per video and total; `no_change_ids` lists the swap problems without a label change)
+and are printed by `track_dataset` and by the `tracks` step of `full_eval` (also when the step is skipped):
+`swap events: 9, label change confirmed: 9, no change: 0, unlabelled: 0; switch events: 5, same GT: 4, different GT: 1, unlabelled: 0`, then the
+`no_change` problem ids. The event, temporal (problems-only) and recovery reports repeat one line at the top: `events whose labels do not change
+at T: n (ids ...)`. Those events are still evaluated (not dropped); `event_results.csv` has the column `event_status`.
+
+### 3.3 Migrating an existing track set (problems_version 2, `--refresh-events`)
+
+Before `problems_version` 2 every swaps-file entry was its own swap problem (T = that entry), so half of the swap problems (the
+`last old frame` entries) had no label change at T. A track set built that way is refused by `full_eval` (the message has the commands). The
+standalone evaluations (`event_eval`, `temporal_eval`, `recovery_eval`) do not refuse it: their reports only add the note
+`N swap problems have no event_check (old track set: run --refresh-events)`, so refresh the track set before running them. The crops do not depend on the events, so nothing is cut again
+and no template is recomputed. On the server (same config yaml, `<work>` = the work folder of the models):
+
+```bash
+git pull                                                      # code with problems_version 2
+# 1. new problems.json per video (no crops; overwrites <out_dir>/problems/<id>/problems.json and summary.json). With problems_dir set in the
+#    config the command still writes <out_dir>/problems: copy it to problems_dir, or unset problems_dir.
+python -m problem_extractor --config <yaml> --dry_run
+# 2. rewrite events / problems / summary of every <out_dir>/track_set/videos/<id>/meta.json (atomic; crops/, tracks, crop_uid, identities
+#    and the templates stay valid). Prints the event_check counts. Shortcut: add --refresh-events to the next full_eval command; it
+#    then lists the old report folders and stops at the first step whose old report is still there (see the guard below), so step 3 is still needed.
+python -m problem_extractor.track_dataset --config <yaml> --refresh-events
+# 3. the old event / temporal / recovery outputs are wrong (the swap frames moved): delete them, for each model
+rm -rf <work>/events/<model>__<preproc> <work>/temporal/<model>__<preproc> <work>/temporal_problems/<model>__<preproc> <work>/recovery/<model>__<preproc>
+# 4. rerun those steps (templates, split and the kit `eval` results are reused; the kit evaluation does not use events)
+python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <model> --work <work> --device cuda \
+    --steps events temporal recovery [--temporal-problems-only]
+```
+**Guard against stale reports.** The `config.yaml` of every events / temporal / recovery report records `meta_sha256` (digest of all `meta.json`
+of the track set). `full_eval` skips a step whose `report.md` exists only when that digest equals the current one; otherwise (the track set was
+refreshed since, or the report's config has no digest because it predates this check) it stops with `track set changed since this report: delete
+<folder> and rerun`. After a refresh `full_eval` prints `now delete the old events / temporal / recovery folders of every model` and lists the existing
+ones. Nothing is deleted automatically.
+
+`--refresh-events` reads the tracking files (`frame_base` as in the config), the new `problems.json` and the existing `meta.json`; it rewrites only
+`events` of every crop, `problems` (history, `event_check`), `problems_version` and `summary.json`. It refuses a `problems.json` that is not
+`problems_version` 2 and a video without a tracking file or `problems.json`, before writing anything. Tracks split by label run do not depend on events
+and stay. A track set written by the new code needs none of this.
 
 ## 4. Event evaluation (`event_eval.py`)
 
@@ -102,6 +157,10 @@ python -m problem_extractor.event_eval --dataset <out_dir>/track_set --templates
 Embeddings: read the `<templates>/{validation,test}/<video>.npz` files, joined on `crop_uid` (the template check
 `check_alignment` is the kit's; use it). Videos that have problems but no template (not in the split) are listed in the report
 (count + ids) and skipped. Crop images for sheets are read from the track set.
+**Swap event frame (problems_version 2):** T of a swap is its first frame with the new label, so the history (`T-window <= frame < T`) carries the old
+label and the gallery crop of the same hypothesis at T the new one. The same T is used by `temporal_eval --problems-only` (queries at T-k, gallery at T) and by
+`recovery_eval` (history `T-window..T-1`, post-event `T..T+N-1`). Each of the three reports has the line `Check from the labels: events whose labels do
+not change at T: n (ids ...)` (section 3.2.1); sheets show `T=<b> (last old frame <a>)` for a swap.
 
 Per swap / switch problem with a frame T. **Changed after the audit (v0.2), decided by the lead from the user's stated goal
 ("match the history of every track at T-N..T-1 against all detections at T")**; it replaces the query/gallery scope of
@@ -138,6 +197,13 @@ Outputs in `--out`: `report.md` (definitions, tables, the list of videos skipped
 one row per query = the history crops (at most 6, evenly spaced up to T, each with its frame offset and label) then the top
 `--topk` gallery crops (cosine, label, positive / negative flag, gate status), and `sheets/<video_id>/index.md` listing the
 problems. Drawing helpers of `reid_eval_kit/reid_eval/matches.py` may be reused if their signatures fit.
+
+**"No sheets written" line (events, temporal, recovery; v0.10).** When an evaluation writes no sheet, `report.md` (section Sheets) and the
+stdout line before the headline (`full_eval`: the step line; recovery `--direction both`: one line per direction, labelled `[post_query]` / `[history_query]`) say `no sheets written, reason: ...`: `` `--no-sheets` ``, sheets exist only with
+`--problems-only` (temporal), all N dropped by `--max-sheets`, write errors (a video whose sheets cannot be written is reported with the error
+and the evaluation goes on; programming errors still stop it), or no swap / switch problem with an event frame in the evaluated videos.
+Without `--videos-dir` / `--annotation-dir` sheets are still written (temporal and recovery, no context panel; the panel note stands in `index.md`),
+so that is not a reason. Implemented once: `event_eval.no_sheets_line`.
 
 ## 4b. Temporal (lag) evaluation (`temporal_eval.py`, v0.4; problems-only mode v0.6)
 
@@ -281,7 +347,7 @@ Layout (a query x gallery matrix with images on both axes; what is shown is deci
   and `report.md` carry the note.
 - `report.md` has a "Sheets" subsection (count, path, parts, cap, notes).
 
-## 4c. Recovery (post-event re-link) evaluation (`recovery_eval.py`, v0.8)
+## 4c. Recovery (post-event re-link) evaluation (`recovery_eval.py`, v0.10)
 
 Question: after a swap or switch, can re-ID **correct** the tracker? The crops of the 10 frames after the event are matched against
 the history before it, represented equally by its start, middle and end, and the re-ID decision is compared with the tracker's own
@@ -290,7 +356,8 @@ assignment (the query's own hypothesis).
 ```
 python -m problem_extractor.recovery_eval --dataset <out_dir>/track_set --templates <work>/templates/<model>__<preproc> --out <dir>
     [--post-frames 10] [--post-offset 0] [--history-window 60] [--parts 3] [--per-part 2] [--post-queries involved|all]
-    [--gate-m 3] [--gate-speed-mps 40] [--videos-dir D --annotation-dir A] [--sheet-queries 6] [--no-sheets] [--max-sheets N]
+    [--gate-m 3] [--gate-speed-mps 40] [--lambdas 0 0.25 0.5 1 2 4 8] [--dist-scale-px 100] [--no-distance-factor] [--no-correctability]
+    [--videos-dir D --annotation-dir A] [--sheet-queries 6] [--no-sheets] [--max-sheets N]
 ```
 `--out` must be new (an existing `report.md` is refused). Decisions (made by the lead, listed in the report):
 
@@ -307,9 +374,14 @@ python -m problem_extractor.recovery_eval --dataset <out_dir>/track_set --templa
   into `--parts` contiguous groups of (nearly) equal crop count (`numpy.array_split`; default 3 = start / mid / end) and `--per-part`
   crops (default 2) are taken evenly spaced from each group (one crop: the middle one). A track with fewer crops than
   `parts * per_part` uses all of them (same groups); with fewer crops than `parts` it has one part per crop. The number of sampled
-  crops per part is recorded (`n_per_part`). Track identity = the most frequent per-crop GT among its sampled crops (ties: smaller id,
-  numeric order) and **purity** = the share of the sampled crops with that GT (null counts in the denominator). A gallery track is
-  **correct** for a query when its identity is not null and equals the query's GT.
+  crops per part is recorded (`n_per_part`). The sampled crops give the **scores** only. **Track identity** = the most frequent per-crop
+  GT over ALL crops of the track in the history window (ties: smaller id, numeric order) and **purity** = the share of the labelled
+  window crops with that GT (unlabelled crops are not in the denominator); the purity of the sampled crops is an extra column
+  (`sampled_purity` in `gallery.csv`). A track with purity < 0.6, or with a tie for the majority, is `mixed` (tag `mixed` under its
+  column on the sheets, column `mixed` in `gallery.csv`, `top1_mixed` / `correct_mixed` in `per_query.csv`); the headline has `clean`
+  rows that leave out the queries whose GT is the majority (or tied for it) of a mixed track. A gallery track is **correct** for a
+  query when its identity is not null and equals the query's GT. The frame index of a video is built once (frame -> crops), so a
+  problem reads only the frames of its window (200 problems x 40 gallery tracks on 240 000 crops: 1.3 s for the 200 galleries).
 - **Score** of a gallery track for a query = cosine of the query to the unit of the mean of the unit embeddings of the track's
   sampled crops (variant `mean`, **headline**) or the maximum cosine over its sampled crops (`max`); variants `start`, `mid`, `end` =
   the `mean` score using only the first / middle (`P // 2`) / last part (P = the track's number of parts; with one part all three
@@ -323,21 +395,34 @@ python -m problem_extractor.recovery_eval --dataset <out_dir>/track_set --templa
   top-1, top-3, mean rank of the first correct track (over scored queries that have one).
 - **Tracker baseline and correction analysis** (the main result). The tracker's assignment of a query is its own hypothesis:
   `own_correct` (the hypothesis is a gallery track and its identity equals the GT), `own_wrong` (a gallery track, other identity or
-  none), `own_absent` (no crop in the history window: the tracker started a new track; e.g. the h2 of a switch). On scored queries:
-  table own status x re-ID top-1 (correct / wrong); **tracker accuracy** = share `own_correct`; **re-ID top-1 accuracy**;
+  none), `own_absent` (no crop in the history window [T-60, T-1]: the tracker started a new track, fragmentation / no link; e.g. the h2 of a
+  switch). The headline reports the three counts separately; **tracker accuracy among linked tracks** = own_correct / (own_correct +
+  own_wrong) and **tracker accuracy overall** = own_correct / scored, per type and per offset. All of these are rates on **error events**:
+  the queries come only from the hypotheses of swap / switch problems (selection bias), not from the tracker's whole output. The report
+  also gives the number of unique query crops next to the (problem, crop) rows. On scored queries:
+  table own status x re-ID top-1 (correct / wrong); **re-ID top-1 accuracy**;
   **CORRECTED** = (own_wrong or own_absent) and re-ID top-1 correct; **HARMED** = own_correct and re-ID top-1 wrong; **net** =
   corrected - harmed; the share of tracker errors re-ID would fix (corrected / (own_wrong + own_absent)) and the share of correct
   assignments it would break (harmed / own_correct). It is the argmax decision **without a threshold**.
 - **Threshold analysis** (headline variant, ungated, scored crop queries): re-ID overrides the tracker only if its top-1 track is not
   the own track, its score is >= t and the own track's score (-inf when absent) is strictly below it; otherwise the tracker's
   assignment stays. Sweep t = none, 0.0, 0.05, ..., 1.0: corrected / harmed / net (equal to the argmax table except for exact score ties).
+  **False links** (v0.9): the net above pays nothing for linking a vehicle that is really new. Per threshold `false_link` = the unscored
+  queries (GT given, no correct gallery track) with own status `own_absent` whose top-1 score is >= t, and
+  `net_with_false_links = corrected - harmed - false_link`; both nets are plotted and the report says how many unscored queries are
+  `own_absent` (new vehicle).
 - **Outputs** in `--out`: `report.md` (definitions, headline table, correction tables per type, per-offset tables, per-variant table
   start / mid / end / mean / max, threshold table, track-level table, per-video speed check, skipped problems with reasons, videos
   skipped), `per_query.csv` (video, set, problem_id, type, T, hypo, frame, offset, query GT, scored, own status, own rank / score,
   headline top-1 track hypo / identity / correct, rank of the first correct track, and per variant top-1 correct, rank, top-1 score
   and best correct score; gated: top-1 correct and rank), `per_problem.csv` (the track-level queries), `per_video.csv`, `per_set.csv`,
   `threshold.csv`, `metrics.json`, `config.yaml`, `plots/` (stacked bars corrected / harmed / unchanged per type, top-1 and tracker accuracy vs frame
-  offset, top-1 by variant, net vs threshold, per-video summary) and `sheets/`.
+  offset, top-1 by variant, net vs threshold, per-video summary; `corrections_by_type.png` splits unchanged into `both right` and
+  `both wrong`) and `sheets/`. Further files: `gallery.csv` (one row per gallery track and problem: identity, purity, sampled purity,
+  mixed, tied identities, crops per part, last crop, `first_frame`, `last_frame`, `window_parts` = window crops per part `11;12;11`, `sampled_frames` =
+  `s:713;721|m:725;730|e:740;750`), `threshold.csv` with `false_link`; v0.10: see 4c.2 and 4c.3. The gate of 4c is
+  named `gated` in the code and the files (`top1_correct_gated`, `rank_first_correct_gated`; summary key `gated`), the pixel variants
+  `dist` / `fused<lambda>` are variants, not gates.
 - **Sheets** (`recovery_sheets.py`, same look and rules as 4b.2: `<out>/sheets/<video>/<problem_id>.jpg`, `_p2.jpg` ... above 16
   columns, `index.md` per video, tiles >= 80 px, geometry from real text sizes with a no-overlap test, `--sheet-queries 6`,
   `--no-sheets`, `--max-sheets N`, context panel from `--videos-dir` / `--annotation-dir`). Panel = frame `T+offset` with the predicted
@@ -345,16 +430,162 @@ python -m problem_extractor.recovery_eval --dataset <out_dir>/track_set --templa
   spread over the post frames (always the first and last), labelled `h=<hypo> GT=<gt>` / `frame f (offset +k)`, with the tracker status
   (`own correct | own wrong | own absent`), re-ID top-1 (`correct | wrong`), the verdict (`CORRECTED | HARMED | same`) and the rank of
   the first correct track (a query that is not scored says why). **Columns** = the gallery tracks: header = a vertical strip with one
-  thumbnail per part (the first sampled crop; letters s m e), `h=<hypo>`, `GT=<identity> (purity %)`, `INV` for involved
-  hypotheses. **Cell** = the headline score and the per-part scores `s m e` in small text; border green = correct track, red = wrong,
+  thumbnail per part (the first sampled crop; under each thumbnail `GT=<id of that crop>` and `<part letters> f<frame of that crop>`, e.g. `s f713`,
+  letters s m e = start, mid, end), then `h=<hypo>`, `GT=<identity over the window> (purity %)`, `n=<window crops> sampled <sampled crops>`,
+  `s11 m12 e11` (window crops per part), `f705-f759` (first and last frame of the track's history in the window), `INV` for involved
+  hypotheses, `mixed` for a mixed track (v0.10: the three info lines). **Cell** = the headline score and the per-part scores `s m e` in small text; border green = correct track, red = wrong,
   grey = a GT is missing; `own` (dotted inner border) on the row's own hypothesis; `top1` (thick border) on the best column, its number
   bold red when it is wrong. Over 16 columns: parts of 16, involved tracks first, then by the highest headline score over the rows;
   marks and ranks are over the whole gallery and the row text says in which part the top-1 / the first correct track is.
+  Context panel labels: a box narrower than 14 px as drawn gets no label and a label that would overlap another is moved or dropped
+  (involved first, then annotations, then the other predictions); the legend says so. v0.10 (4c.2): every cell has `d=<px>px` and `gap <k>f` (frames between the query and the track's last crop), the
+  fused top-1 column has an `f` mark and the row text a line `fused: correct|wrong -> CORRECTED|HARMED|same`.
 - `full_eval` step `recovery` (after `temporal`, output `<work>/recovery/<model>__<preproc>/`, skip marker `report.md`; options
   `--recovery-post-frames`, `--recovery-history-window`, `--recovery-parts`, `--recovery-per-part`, `--recovery-queries`,
-  `--recovery-no-sheets`, `--recovery-max-sheets`; the gate from `--gate-road-m` / `--gate-road-speed-mps`; `videos_dir` /
-  `annotation_dir` from the config; a rerun with other options stops as for the other steps). It prints the headline: tracker
-  accuracy, re-ID top-1, corrected, harmed, net and n for `both`.
+  `--recovery-no-sheets`, `--recovery-max-sheets`, `--recovery-lambdas`, `--recovery-dist-scale-px`, `--recovery-no-distance-factor`,
+  `--recovery-no-correctability`, `--recovery-direction post_query|history_query|both` (4d); the gate from `--gate-road-m` / `--gate-road-speed-mps`; `videos_dir` /
+  `annotation_dir` from the config; a rerun with other options stops as for the other steps, the new options included). It prints the
+  headline: tracker accuracy (overall and linked), the own status counts, re-ID top-1, corrected, harmed, false links, nets and n for
+  `both`, then a line with lambda* and the fused numbers on the test videos (held out) and, labelled in-sample for lambda*, on all videos, and a line with the outcome counts (corrected / harmed / not corrected /
+  no candidate / both right).
+
+### 4c.2 Distance factor (v0.10)
+
+"Each time prefer the detection closer to where the track ended." For a query crop q (frame f_q) and a gallery track g:
+`d_px(q, g)` = Euclidean distance in image pixels between the centre of the query box and the centre of the box of g's LAST crop in
+the history window (the crop with the largest frame < T; centre = x + w/2, y + h/2 of the crop `bbox`), and `gap(q, g) = f_q - last_frame_g`.
+Variants (the cosine variants are unchanged, `mean` stays the headline):
+- `dist`: rank by the smallest `d_px` only (what a tracker does; score = -d_px, ties to the lowest hypothesis id).
+- `fused(lambda)` (`fused<lambda>`, e.g. `fused1`): score = cosine(`mean`) - lambda * d_px / `--dist-scale-px` (default 100: lambda = 1 means
+  100 px cost 1.0 of cosine), larger is better. `--lambdas` default 0 0.25 0.5 1 2 4 8; lambda = 0 is the cosine variant `mean` (the
+  tests check it: same counters, ranks and top-1 in every row).
+- **lambda\*** = the lambda with the best net (corrected - harmed, ties to the smaller lambda) on the **validation** videos; the test set
+  is reported with it, the all-videos numbers are flagged in-sample. No validation query scored: chosen on all queries and flagged
+  in-sample. Choosing needs every video, so the sheets are written in a second pass over the videos.
+  Every report section that applies lambda* to all videos (per frame offset, per video, fused threshold table and `threshold_fused.csv` column
+  `basis`, the fused correctability tables, the lambda-sweep plot axis) says "in-sample for lambda*" too; `correctability.py` standalone with
+  `--fused-variant` on a folder written with `--no-distance-factor` stops with a message naming the missing columns.
+- Everything the cosine variant has exists for `dist` and `fused(lambda*)`: top-1 / top-3 / mean rank, the own status x top-1 table
+  (`metrics.json`), corrected / harmed / net per type, offset, set and video (`per_set.csv`, `per_video.csv` rows for every variant; the
+  report has the per offset and per video tables), and for fused(lambda*) the threshold sweep (`threshold_fused.csv`; the thresholds are
+  20 equal steps between the lowest and the highest top-1 fused score, because the fused score is not in [0, 1]).
+- `per_query.csv` columns: per variant `top1_correct`, `rank`, `score_top1`, `score_best_correct`, `top1_hypo`, `d_px_top1`; per query
+  `d_px_top1`, `gap_top1` (headline top-1), `d_px_correct`, `gap_correct`, `correct_hypo` (the correct track with the best cosine; `n_correct` and
+  `correct_hypos` list all of them), `d_px_own`, `gap_own`; for the top-1, the correct and the own track the history columns
+  `<top1|correct|own>_first_frame`, `_last_frame` (the `last_frame_g` of the gap), `_window_parts`, `_sampled_frames` (as in `gallery.csv`).
+  The track-level queries (`per_problem.csv`) use the box and frame of their first post crop and carry the same top-1 / correct columns.
+- Report: "Matching variants" tables (reid | dist | fused(lambda*) | reid + road-distance gate: top-1, corrected, harmed, net, n; validation, test,
+  all videos, per type), the lambda sweep table (`*` = lambda*) and `plots/lambda_sweep.png` (net, corrected, harmed, top-1 against lambda,
+  per type, `dist` dashed), `plots/net_vs_threshold_fused.png`. `--no-distance-factor` skips all of this (the `d_px` columns remain).
+
+### 4c.3 Correctability (`correctability.py`, v0.10; the `harmed` problem class and the inverse direction: 4d)
+
+Which problems can re-ID correct and which cannot (`correctability/` in the recovery out dir and a section in `report.md`; skip with
+`--no-correctability`; standalone `python -m problem_extractor.correctability --recovery-out D --dataset <track_set> [--fused-variant fused1]`).
+Everything for the headline variant (`reid`, suffix `_reid`) and for fused(lambda*) (`_fused`).
+`correctability.py` needs pandas (requirements.txt) but imports without it: `build` then raises `RuntimeError("correctability needs pandas ...")`,
+and `recovery_eval` prints a warning, skips `correctability/` and says so in the report ("Correctability not written: ...").
+- **Query outcome classes** (per post-event crop): `both right` (own correct, top-1 right), `corrected` (own wrong or absent, top-1 right),
+  `not corrected: wrong rank` (a correct track is in the gallery, own wrong or absent, top-1 wrong; the rank of the first correct track is kept
+  in `per_query.csv`), `harmed` (own correct, top-1 wrong: "own right but re-ID wrong"), `no candidate` (not scored), split by reason (`no_candidate_reason`):
+  `gt missing`, `identity not in history` (no window crop has the GT: a new vehicle), `identity only a minority in a track` (the GT is on some
+  window crops but is the identity of no track, e.g. a mixed track or a tie).
+- **Problem outcome** from the track-level queries (4c) of its involved hypotheses, scored ones: `no candidate` (none scored), else among the tracker
+  errors (own wrong or absent) `no tracker error` (none, and the top-1 keeps every correct assignment), `harmed` (v0.11: none, but the top-1 breaks a correct assignment),
+  `fully correctable` (all put right by the top-1), `partly correctable`, `not correctable` (none).
+  **Upper bound** = the share of problems with a correct track in the gallery (what re-ID could ever fix). Skipped problems (no gallery / no post crop) are
+  not counted. `problem_outcomes.csv` has one row per problem and variant.
+- **Factors** (columns of `per_query.csv`): `box_h`, `box_area` (px of the query box), `distance_m` (camera; empty = unknown), `occluded` (annotation flag, empty =
+  unknown), `n_visible` keypoints, `gap_correct`, `n_gallery` (crowding), `d_px_correct`, `d_px_top1`, `cos_best_correct`, `cos_best_wrong`, `cos_margin` (best correct
+  minus best wrong), `correct_purity`, `correct_mixed`, `type`, `video`.
+- **Statistics** (`correctability.csv`; report section "What can be corrected"): outcome counts and rates with n for all / type / set / video, and per bin of
+  each factor (scored queries; box height and crowding in quartiles of the data, the others in fixed bins) the corrected rate among tracker errors (corrected / (corrected +
+  not corrected)) with n; the rate of a bin with fewer than 10 tracker errors is masked. The cosine margin of the headline variant is positive exactly when its top-1
+  is right, so its bins only restate the outcome.
+- **Plots** (`correctability/plots/`; one colour per outcome class everywhere): `outcomes_by_type_video_<tag>`, `problem_outcomes_<tag>` (with the upper bound),
+  `rate_by_factor_<tag>`, `margin_vs_distance_<tag>` (scatter, line margin = 0), `rank_of_correct_<tag>`, `status_vs_outcome_<tag>` (counts and row %), and
+  `outcomes_by_variant` (reid / dist / fused). **Montages** `examples/{corrected,uncorrected_wrong_rank,no_candidate,harmed}.jpg` (and `examples/fused/` for the fused
+  variant): up to 24 cases, per video evenly spaced then round-robin over the videos (deterministic); each case = the problem id and the tracker status, then the thumbnails
+  query | tracker's own track (last crop) | correct track | top-1, each with `h=<prediction id> GT=<id>`, its score and `d=<px>px`.
+
+## 4d. Inverse direction, keypoints, accuracy of the correction (`recovery_eval.py`, v0.11)
+
+```
+python -m problem_extractor.recovery_eval ... [--direction post_query|history_query|both]
+```
+`full_eval --recovery-direction post_query|history_query|both` (part of the rerun check; a folder written before the option existed counts as `post_query`).
+Everything of 4c, 4c.2 and 4c.3 is reused; this section lists what is new or different.
+
+### 4d.1 `--direction history_query` (the inverse)
+
+`post_query` (default, 4c): the post-event crops are the queries, the history tracks the gallery. `history_query`: the history tracks are the queries and the
+post-event tracks the gallery. User decision: history = query, post-event = gallery.
+- **Queries**: for every swap / switch problem at T, each history track of the involved hypotheses (`--post-queries all`: of every hypothesis) = the hypothesis'
+  crops in `[T-history_window, T-1]` (all segments merged), represented by the start / mid / end parts x per-part sampled crops exactly as a gallery track of 4c.
+  Identity = the majority per-crop GT over ALL window crops (ties: the smaller id), purity and `mixed` (< 0.6, ties) as in 4c; null identity = not scored. One query per
+  (problem, hypothesis); with `--post-queries all` the other hypotheses' history tracks are crop-level queries only (per_query.csv, the crop-level tables) and never a track-level
+  row, so a problem is judged on its involved hypotheses only; a hypothesis without a history crop (the h2 of a switch) is not a query. The queries are the track-level queries, so `per_problem.csv`
+  has the same rows as `per_query.csv` (the track-level table of the report is the headline table); `offset` is always 0, `frame` = the last history crop, and
+  the per-offset tables and plot are not made.
+- **Gallery** = the post-event tracks: every hypothesis with a crop in `T+post_offset .. T+post_offset+post-1` (default T..T+9), represented by ALL its crops there
+  (three contiguous groups only for display: first / middle / last third). Identity (majority GT over those crops, ties: smaller id), purity and `mixed` by the
+  same rule. The **correct** candidate = the one whose identity equals the query's identity (several candidates can be correct); **scored** = identity not null and a
+  correct candidate exists; `no_candidate_reason`: `gt missing`, `identity not in post-event crops` (the vehicle has no crop after T: it vanished or left), `identity only a
+  minority in a track`.
+- **Score** (track level): the mean cosine over all pairs (sampled query crop, candidate crop) = (mean of the query unit vectors) . (mean of the candidate unit vectors), the
+  mean vectors are **not** re-normalised (variant `mean`, headline; this differs from the forward `mean`, which takes the cosine to the unit of the mean); `max` = the best pair;
+  `start` / `mid` / `end` = the same mean using only that part of the query. Ties go to the lowest hypothesis id. Variants `dist` / `fused<lambda>` as in 4c.2 with
+  **d_px = distance between the centre of the box of the query's last history crop (largest frame < T) and the centre of the box of the candidate's FIRST post-event crop**,
+  gap = frames between the two; lambda* is chosen on the validation videos only (the test numbers are held out, the all-videos numbers are in-sample for lambda*), as in 4c.2.
+- **Gate** (diagnostic): a candidate is allowed when the road position of its first post-event crop is within `gate_m + gate_speed * |first frame of the candidate - last
+  query frame| / fps` metres of the position of the query's last history crop (unknown = not gated).
+- **Tracker status** of a query = the candidate with the same hypothesis id: `own_correct` (its identity equals the query's), `own_wrong`, `own_absent` (that hypothesis has
+  no crop in the post-event window). CORRECTED / HARMED / net, top-1 / top-3 / mean rank, the threshold sweep with `false_link` (a scored-less query whose identity is not
+  among the candidates and whose own hypothesis is absent = a **vanished** vehicle that re-ID would link to a wrong candidate), lambda*, correctability
+  (query outcome classes, problem outcomes, upper bound) and the sheets all use the same code as `post_query`. `clean` rows in `history_query` leave out the queries whose own
+  (query) track is `mixed` as well as those whose identity is the majority of a mixed candidate.
+- A problem with no track-level query of an involved hypothesis (`--post-queries all` and crops only of other hypotheses, in either direction) is a **skipped** problem with the reason
+  `no track-level query: ...` (section Problems); its crop-level queries stay in the crop-level tables. The evaluated problems = the n of the accuracy table = the rows of `problem_outcomes.csv`.
+- `per_query.csv` has extra columns `query_purity`, `query_mixed`, `query_first_frame`, `query_sampled_frames` (empty in `post_query`); `gallery.csv` describes the candidates
+  (`anchor_crop_uid` = the FIRST post-event crop here, the LAST history crop in `post_query`). Sheets: rows = the history track of each involved hypothesis (thumbnail =
+  its last crop; text: `GT` with purity, history frames, sampled frames, tracker status, verdict, `n_vis`), columns = the post-event tracks (strip: first crop of each third;
+  `n=<post crops>`, `s4 m3 e3`, `f<first>-f<last>`).
+- `--direction both`: `post_query` into `<out>/post_query/` and `history_query` into `<out>/history_query/` (each complete, with its own sheets, plots and
+  correctability) and a top-level `report.md` with a comparison table (problems, outcomes, upper bound, achieved, scored queries, top-1, corrected, harmed; cosine
+  and fused; test and all videos), `config.yaml` (`direction: both`, the rerun check of `full_eval`) and `metrics.json`. The sheet budget `--max-sheets` is per direction.
+
+### 4d.2 Keypoints (diagnostic only, in both directions)
+
+Every crop carries `keypoints {n_total, n_visible, visible, visible_indices}` (`crops.keypoint_meta`, visible = visibility != 0 of the 31 keypoints); the loader keeps the
+visible set as a bit mask (`Crop.vis`) and `n_visible`. A crop without keypoint information (`vis` None) is counted and **excluded** from every keypoint number; nothing
+crashes. The keypoints are **not** part of any score.
+- Pair of two crops: `shared = |vis_q & vis_g|`, `union = |vis_q | vis_g|`, `kp_rate = shared / union` (0 when the union is empty). A query made of several crops (a
+  history track) or a gallery track of several crops pools the crop pairs of the crops that make the score (the sampled query crops x the sampled gallery crops / all
+  candidate crops): `kp_rate = total shared / total union`, mean shared and mean union are shown (`kp 9/14 (64%)`); pairs where either crop has no keypoints are dropped; no pair
+  left = no kp_rate (empty, not 0). `n_vis` of a track = the mean `n_visible` of those crops.
+- `per_query.csv`: `n_vis_q`, `n_vis_g_top1`, `n_vis_g_correct` (the correct track with the best cosine), `kp_rate_top1`, `kp_rate_correct`, `kp_rate_own`. `gallery.csv`:
+  `n_vis_mean` (all crops of the track) and `n_vis_parts` (per part, the sampled crops, `;`-joined). Sheets: every cell has `kp <shared>/<union> (<rate>%)` (cells and tiles grow to
+  96 px; no keypoint information in the whole sheet: nothing is drawn), every thumbnail has `nvis <n>` under it, the row text has `n_vis`.
+- Report section **Keypoints** (+ `plots/keypoints.png`): crops without keypoints, the mean kp_rate of the same-vehicle pairs (= the correct candidates of every scored
+  query) and of the different-vehicle pairs, the AUC of kp_rate for same / different (exact, ties 1/2; candidates without a GT identity are in neither class), the headline-variant top-1 accuracy with corrected / harmed per bin of
+  `kp_rate_correct` (< 25, 25-50, 50-75, >= 75 %, unknown) and per bin of `min(n_vis_q, n_vis_g_correct)` (the keypoint bins of 4, int part), and the mean kp_rate to the top-1
+  track when it is correct and when it is wrong. All videos, no gate.
+
+### 4d.3 Accuracy of the correction (top of every report, stdout headline, `problem_outcomes.csv`)
+
+Per problem, from its track-level queries (the scored ones; `correctability.problem_class`): **no candidate** (none scored), **no tracker error** (every scored query is
+`own_correct` and the top-1 keeps it), **harmed** (no tracker error, but the top-1 breaks a correct assignment; new in v0.11), else among the tracker errors (own wrong
+or absent) **fully corrected** (= `fully correctable` of 4c.3: all put right by the top-1), **partly**, **not corrected** (re-ID wrong). `upper bound` = share of problems with
+a candidate; `achieved` = fully corrected / (fully + partly + not corrected) (the problems with a tracker error and a candidate), `achieved incl. partly` also counts the partly
+corrected. The table has all videos and the test videos, per type (swap / switch / both), for the cosine variant and for fused(lambda*) (its all-videos rows are labelled in-sample
+for lambda*). The stdout headline starts with the same numbers (all, test, per type, fused test) before the lines of 4c. It needs no pandas (`correctability.py` has the pure
+functions `problem_outcome_rows`, `accuracy_summary`; the pandas part is `correctability/`).
+- `problem_outcomes.csv` (top level, always written; `correctability/problem_outcomes.csv` is the same data for the standalone use): `variant` (reid / fused), `video`,
+  `problem_id`, `type`, `set`, `n_queries`, `n_scored`, `errors`, `fixed`, `harmed`, `outcome`, `reason` (e.g. `re-ID top-1 right for 1 of 2 tracker errors, wrong for the rest
+  (correct track at rank 2)`, `tracker right, re-ID top-1 wrong for 1 query`, `no scored query: identity not in history`) and `sheet` = the path of the problem's sheet relative to the
+  output folder (empty: no sheet written).
+- Report section **Problem list**: every evaluated problem, grouped by outcome (fully corrected, partly, not corrected, harmed, no tracker error, no candidate), with `reason`, the
+  fused outcome and the sheet path as a link. Skipped problems are in the section Problems (no gallery / no query, with the reason).
 
 ## 5. Tests and checks
 

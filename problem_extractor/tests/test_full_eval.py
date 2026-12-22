@@ -1,5 +1,6 @@
 """full_eval: split-size rule, skip-if-exists, refusals, device. The heavy steps are mocked."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -23,10 +24,12 @@ def ctx(tmp: Path, val_frac=0.2, **kw) -> fe.Ctx:
     return fe.Ctx(cfg, tmp / "cfg.yaml", "mod:fn", "m", "letterbox", 8, "cpu", val_frac, tmp / "out", tmp / "work", **kw)
 
 
-GATES = {"gate_radius_px": 100.0, "gate_road_m": 3.0, "gate_road_speed_mps": 40.0}
-RECOVERY = {"post_frames": 10, "history_window": 60, "parts": 3, "per_part": 2, "queries": "involved", "gate_m": 3.0, "gate_speed_mps": 40.0,
-            "sheets": True, "max_sheets": None}
-TEMPORAL = {"max_lag": 60, "t_step": 1, "gate_m": 3.0, "gate_speed_mps": 40.0, "d_bin_edges": [1.0, 2.0, 5.0, 10.0, 20.0]}
+DIGEST = hashlib.sha256().hexdigest()   # meta_digest of a track set without videos: what a finished report records in its config.yaml
+GATES = {"gate_radius_px": 100.0, "gate_road_m": 3.0, "gate_road_speed_mps": 40.0, "meta_sha256": DIGEST}
+RECOVERY = {"meta_sha256": DIGEST, "post_frames": 10, "history_window": 60, "parts": 3, "per_part": 2, "queries": "involved", "gate_m": 3.0, "gate_speed_mps": 40.0,
+            "sheets": True, "max_sheets": None, "lambdas": [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0], "dist_scale_px": 100.0, "distance_factor": True,
+            "correctability": True}
+TEMPORAL = {"meta_sha256": DIGEST, "max_lag": 60, "t_step": 1, "gate_m": 3.0, "gate_speed_mps": 40.0, "d_bin_edges": [1.0, 2.0, 5.0, 10.0, 20.0]}
 
 
 def touch(path: Path, text="{}"):
@@ -127,7 +130,7 @@ class SkipTest(unittest.TestCase):
 
     def test_track_set_is_resumed_never_rebuilt_over_existing_files(self):
         seen = {}
-        fake = {"videos": {}, "n_tracks": 0, "n_crops": 0, "errors": {}}
+        fake = {"videos": {}, "n_tracks": 0, "n_crops": 0, "errors": {}, "event_check": None}
         with mock.patch.object(fe, "run_tracks", lambda cfg: seen.update(cfg) or fake):
             fe.step_tracks(self.c)           # the config says overwrite: true
         self.assertIs(seen["overwrite"], False)
@@ -135,7 +138,7 @@ class SkipTest(unittest.TestCase):
 
     def test_unfinished_track_set_is_not_skipped(self):
         touch(self.c.track_set / "videos" / "1" / "meta.json")      # no summary.json: a run did not finish
-        fake = {"videos": {}, "n_tracks": 0, "n_crops": 0, "errors": {}}
+        fake = {"videos": {}, "n_tracks": 0, "n_crops": 0, "errors": {}, "event_check": None}
         with mock.patch.object(fe, "run_tracks", return_value=fake) as m:
             skipped, _ = fe.step_tracks(self.c)
         self.assertFalse(skipped)
@@ -152,6 +155,95 @@ class SkipTest(unittest.TestCase):
         m.assert_not_called()
         self.assertTrue(skipped)
         self.assertIn("my_problems", msg)
+
+    def old_track_set(self):
+        touch(self.c.track_set / "summary.json")
+        touch(self.c.track_set / "videos" / "787" / "meta.json", json.dumps({"video_id": "787"}))     # no problems_version
+
+    def test_old_track_set_is_refused_with_the_refresh_command(self):
+        self.old_track_set()
+        with self.assertRaises(SystemExit) as cm:
+            fe.run(self.c, ["events"])
+        msg = str(cm.exception)
+        self.assertIn("python -m problem_extractor.track_dataset --config <config.yaml> --refresh-events", msg)
+        self.assertIn("python -m problem_extractor --config <config.yaml> --dry_run", msg)
+        self.assertIn("787", msg)
+        self.assertIn("templates", msg)
+
+    def test_refresh_events_flag_refreshes_the_old_track_set_then_runs_the_steps(self):
+        self.old_track_set()
+        self.c.refresh_events = True
+        summary = {"event_check": {"swap": {"n": 9, "label_change": 8, "no_change": 1, "unlabelled": 0, "no_check": 0, "no_change_ids": ["787_swap_3"]},
+                                   "switch": {"n": 5, "same_gt": 4, "different_gt": 1, "unlabelled": 0, "no_check": 0}}}
+        out = io.StringIO()
+        with mock.patch.object(fe, "refresh_events", return_value=summary) as m, mock.patch.object(fe, "check_problems_current") as chk, \
+                contextlib.redirect_stdout(out):
+            fe.run(self.c, [])
+        m.assert_called_once_with(self.c.cfg)
+        chk.assert_called_once()
+        self.assertIn("swap events: 9, label change confirmed: 8, no change: 1, unlabelled: 0", out.getvalue())
+        self.assertIn("swaps without label change at T: 787_swap_3", out.getvalue())
+
+    def test_finished_reports_of_a_changed_track_set_are_refused(self):
+        c = self.c
+        touch(c.templates / c.label / "manifest.json")
+        for step, folder, cfg in (("events", c.events, GATES), ("temporal", c.temporal, TEMPORAL), ("recovery", c.recovery, RECOVERY)):
+            touch(folder / "report.md", "x")
+            touch(folder / "config.yaml", yaml.safe_dump(cfg))
+            self.assertTrue(getattr(fe, f"step_{step}")(c)[0], step)                      # unchanged track set: skipped
+        touch(c.track_set / "videos" / "787" / "meta.json", json.dumps({"video_id": "787"}))   # a refresh rewrites meta.json
+        for step, folder in (("events", c.events), ("temporal", c.temporal), ("recovery", c.recovery)):
+            with self.assertRaisesRegex(SystemExit, rf"{step}: track set changed since this report.*delete {folder} and rerun"):
+                getattr(fe, f"step_{step}")(c)
+
+    def test_finished_report_without_a_digest_is_refused(self):
+        c = self.c
+        touch(c.templates / c.label / "manifest.json")
+        for step, folder, cfg in (("events", c.events, GATES), ("temporal", c.temporal, TEMPORAL), ("recovery", c.recovery, RECOVERY)):
+            touch(folder / "report.md", "x")
+            touch(folder / "config.yaml", yaml.safe_dump({k: v for k, v in cfg.items() if k != "meta_sha256"}))
+            with self.assertRaisesRegex(SystemExit, rf"{step}: track set changed since this report.*no meta_sha256.*delete {folder}"):
+                getattr(fe, f"step_{step}")(c)
+
+    def test_refresh_lists_the_old_report_folders_to_delete(self):
+        self.c.refresh_events = True
+        touch(self.c.track_set / "summary.json")
+        touch(self.c.events / "report.md", "x")
+        touch(self.c.recovery / "report.md", "x")
+        out = io.StringIO()
+        with mock.patch.object(fe, "refresh_events", return_value={}), mock.patch.object(fe, "check_problems_current"), \
+                mock.patch.object(fe, "stale_videos", return_value=["787"]), contextlib.redirect_stdout(out):
+            fe.run(self.c, [])
+        line = next(l for l in out.getvalue().splitlines() if "now delete the old events / temporal / recovery folders of every model" in l)
+        self.assertIn(str(self.c.events), line)
+        self.assertIn(str(self.c.recovery), line)
+        self.assertNotIn(str(self.c.temporal), line)
+
+    def test_refresh_events_without_a_track_set_stops(self):
+        self.c.refresh_events = True
+        with self.assertRaisesRegex(SystemExit, "no finished track set"):
+            fe.run(self.c, [])
+
+    def test_old_problems_json_is_refused_by_the_problems_step(self):
+        old = {"problem_id": "787_swap_1", "type": "swap", "frame": 5, "hypo_ids": [1], "gt_ids": [1], "boxes": []}
+        touch(self.c.out / "problems" / "summary.json")
+        touch(self.c.out / "problems" / "787" / "problems.json", json.dumps([old]))
+        with self.assertRaisesRegex(SystemExit, "not problems_version 2.*--dry_run"):
+            fe.step_problems(self.c)
+        touch(self.c.out / "problems" / "787" / "problems.json", json.dumps([{**old, "problems_version": 2, "last_old_frame": 4}]))
+        self.assertTrue(fe.step_problems(self.c)[0])
+
+    def test_tracks_step_prints_the_event_counts(self):
+        ec = {"swap": {"n": 9, "label_change": 9, "no_change": 0, "unlabelled": 0, "no_check": 0, "no_change_ids": []},
+              "switch": {"n": 5, "same_gt": 4, "different_gt": 1, "unlabelled": 0, "no_check": 0}}
+        fake = {"videos": {}, "n_tracks": 0, "n_crops": 0, "errors": {}, "event_check": ec}
+        with mock.patch.object(fe, "run_tracks", return_value=fake):
+            _, msg = fe.step_tracks(self.c)
+        self.assertIn("swap events: 9, label change confirmed: 9, no change: 0, unlabelled: 0", msg)
+        touch(self.c.track_set / "summary.json", json.dumps(fake))      # skipped: the counts come from summary.json
+        skipped, msg = fe.step_tracks(self.c)
+        self.assertTrue(skipped)
+        self.assertIn("swap events: 9, label change confirmed: 9", msg)
 
     def test_a_second_model_in_the_same_work_dir_is_exported_and_evaluated(self):
         a, b = self.c, ctx(self.tmp)
@@ -322,6 +414,8 @@ class RecoveryStepTest(unittest.TestCase):
         self.assertEqual((k["post_frames"], k["history_window"], k["parts"], k["per_part"], k["queries"]), (5, 30, 2, 3, "all"))
         self.assertEqual((k["gate_m"], k["gate_speed"], k["sheets"], k["max_sheets"]), (5.0, 20.0, False, 4))
         self.assertEqual((k["videos_dir"], k["annotation_dir"]), (self.tmp.joinpath("v").resolve(), self.tmp.joinpath("a").resolve()))
+        self.assertEqual((k["lambdas"], k["dist_scale_px"], k["distance_factor"], k["make_correctability"]),
+                         ((0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0), 100.0, True, True))
         self.assertFalse(skipped)
         self.assertEqual(msg, f"tracker_acc=0.1 reid_top1=0.7 corrected=5 harmed=1 net=+4 n_scored=9 -> {c.recovery}")
 
@@ -340,8 +434,33 @@ class RecoveryStepTest(unittest.TestCase):
             c.recovery_queries, c.gate_road_m = "involved", 4.0                                    # the gate is part of the check
             with self.assertRaisesRegex(SystemExit, r"gate_m': \(3.0, 4.0\)"):
                 fe.step_recovery(c)
+            c.gate_road_m = 3.0                                                                    # so are the distance factor and the correctability
+            for attr, value, pattern in (("recovery_lambdas", (0.0, 1.0), r"lambdas"), ("recovery_dist_scale_px", 50.0, r"dist_scale_px': \(100.0, 50.0\)"),
+                                         ("recovery_distance_factor", False, r"distance_factor': \(True, False\)"),
+                                         ("recovery_correctability", False, r"correctability': \(True, False\)"),
+                                         ("recovery_direction", "history_query", r"direction': \('post_query', 'history_query'\)"),
+                                         ("recovery_direction", "both", r"direction': \('post_query', 'both'\)")):
+                old = getattr(c, attr)
+                setattr(c, attr, value)
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    fe.step_recovery(c)
+                setattr(c, attr, old)
         rc.assert_not_called()
         self.assertEqual((c.recovery / "report.md").read_text(), "old")
+        touch(c.recovery / "config.yaml", yaml.safe_dump({**RECOVERY, "direction": "both"}))        # a folder written with the direction is compared too
+        c.recovery_direction = "both"
+        with mock.patch.object(fe.recovery_eval, "run") as rc:
+            self.assertTrue(fe.step_recovery(c)[0])
+            c.recovery_direction = "post_query"
+            with self.assertRaisesRegex(SystemExit, r"direction': \('both', 'post_query'\)"):
+                fe.step_recovery(c)
+        rc.assert_not_called()
+
+    def test_direction_is_passed_to_the_evaluation(self):
+        self.c.recovery_direction = "history_query"
+        with mock.patch.object(fe.recovery_eval, "run", return_value={}) as rc, mock.patch.object(fe.recovery_eval, "headline", return_value="h"):
+            fe.step_recovery(self.c)
+        self.assertEqual(rc.call_args.kwargs["direction"], "history_query")
 
     def test_command_line_options(self):
         tmp = self.tmp
@@ -353,14 +472,24 @@ class RecoveryStepTest(unittest.TestCase):
             d = seen["c"]
             self.assertEqual((d.recovery_post_frames, d.recovery_history_window, d.recovery_parts, d.recovery_per_part, d.recovery_queries,
                               d.recovery_sheets, d.recovery_max_sheets), (10, 60, 3, 2, "involved", True, None))
+            self.assertEqual((d.recovery_lambdas, d.recovery_dist_scale_px, d.recovery_distance_factor, d.recovery_correctability),
+                             ((0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0), 100.0, True, True))
+            self.assertEqual(d.recovery_direction, "post_query")
             fe.main(base + ["--recovery-post-frames", "5", "--recovery-history-window", "30", "--recovery-parts", "2", "--recovery-per-part", "1",
                             "--recovery-queries", "all", "--recovery-no-sheets", "--recovery-max-sheets", "7", "--steps", "recovery"])
             d = seen["c"]
             self.assertEqual((d.recovery_post_frames, d.recovery_history_window, d.recovery_parts, d.recovery_per_part, d.recovery_queries,
                               d.recovery_sheets, d.recovery_max_sheets), (5, 30, 2, 1, "all", False, 7))
             self.assertEqual(seen["steps"], ["recovery"])
+            fe.main(base + ["--recovery-lambdas", "0", "1.5", "--recovery-dist-scale-px", "50", "--recovery-no-distance-factor", "--recovery-no-correctability"])
+            d = seen["c"]
+            self.assertEqual((d.recovery_lambdas, d.recovery_dist_scale_px, d.recovery_distance_factor, d.recovery_correctability), ((0.0, 1.5), 50.0, False, False))
+            fe.main(base + ["--recovery-direction", "both"])
+            self.assertEqual(seen["c"].recovery_direction, "both")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             fe.main(base + ["--recovery-parts", "0"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            fe.main(base + ["--recovery-direction", "sideways"])
 
 
 class RefusalTest(unittest.TestCase):

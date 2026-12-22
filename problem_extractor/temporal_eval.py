@@ -40,8 +40,8 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 import yaml
 
-from . import lag_sheets
-from .event_eval import DEFAULT_FPS, EVENT_TYPES, clean, load_video, table
+from . import event_check, lag_sheets
+from .event_eval import DEFAULT_FPS, EVENT_TYPES, SHEET_ERRORS, clean, load_video, no_sheets_line, table
 from .inputs import video_index
 from .pipeline import check_out_dir
 from .reid_problem import MIN_NEG_FOR_TAR, meta_digest, pct
@@ -363,7 +363,7 @@ def problem_lines(res: dict, cfg: dict) -> List[str]:
     """Section "Problems: lag table" (problems-only mode): per type, the lags of REPORT_LAGS, both scopes."""
     N = cfg["max_lag"]
     head = ["scope", "lag", "queries", "scored", "pos", "neg", "pos rate", "pair AUC", "top-1 no gate", "top-1 distance gate"]
-    L = ["", "## Problems: lag table", "",
+    L = ["", "## Problems: lag table", "", f"Check from the labels: {res['event_check_line']}.", "",
          f"Queries: {'the crops at T-k of the hypotheses of the problem (`hypo_ids`)' if cfg['queries'] == 'involved' else 'every crop at T-k'}; "
          "gallery: every crop at T. `queries` = crops at T-k, `scored` = queries whose gallery (of the scope) has a candidate with "
          f"their identity. Headline: `cross_track`. `*` = fewer than {MIN_CELL} positives or negatives (the AUC plot leaves such lags "
@@ -387,16 +387,15 @@ def problem_lines(res: dict, cfg: dict) -> List[str]:
                              f4(r["auc"]) + few, top_str(r["top"]["none"]), top_str(r["top"]["dist"])])
         L += table(head, rows)
     sh = res["sheets"]
-    L += ["", "### Sheets", ""]
-    if sh["enabled"]:
+    L += ["", "### Sheets", ""] + [no_sheets_line(sh)] * (not sh["n"])
+    if sh["n"]:
         L += [f"{sh['n']} query x gallery sheets in `{sh['dir']}/<video>/<problem_id>.jpg` (index: `{sh['dir']}/<video>/index.md`; rows = up to "
               f"{cfg['sheet_queries']} queries per involved hypothesis, columns = every crop at T, cell = cosine; the legend is on the sheet; a gallery of more than {lag_sheets.MAX_COLS} crops is split in parts `<problem_id>_p2.jpg`, ...)."]
         if sh["dropped"]:
             L += ["", f"`--max-sheets {cfg['max_sheets']}`: {sh['n']} sheets written, {sh['dropped']} dropped by the cap."]
         L += [f"- {v}: {x['n']} sheets" + (f"; {x['dropped']} dropped by --max-sheets" if x["dropped"] else "") + (f"; {x['note']}" if x["note"] else "")
               for v, x in sh["videos"].items() if x["note"] or x["dropped"]]
-    else:
-        L += ["Sheets are off (`--no-sheets`)."]
+    L += [f"- {v}: sheets not written ({x['error']})" for v, x in sh["videos"].items() if x.get("error")]
     none = [p for p in res["problem_status"] if p["n_queries"] == 0]
     L += ["", f"### Problems without a query ({len(none)})", ""]
     if none:
@@ -434,6 +433,8 @@ def write_report(out: Path, res: dict, cfg: dict) -> None:
         f"d <= {cfg['gate_m']} m + {cfg['gate_speed_mps']} m/s x k / fps (unknown d is not gated)."]
     if po:
         L += problem_lines(res, cfg)
+    else:
+        L += ["", "### Sheets", "", no_sheets_line(res["sheets"])]
     for sc in SCOPES:
         s = tot["scopes"][sc]
         L += ["", f"## Scope {sc}: by lag (all videos" + (", swap and switch together)" if po else ")"), "",
@@ -751,6 +752,7 @@ def run(dataset: Path, templates: Path, out: Path, max_lag: int = 60, t_step: in
     total = {g: Level(max_lag, len(dbins)) for g in groups}
     sets: Dict[str, Dict[str, Level]] = {}
     videos, skipped, no_problems, status = [], [v for v in ids if v not in tpl_files], [], []
+    ev_probs: List[dict] = []
     make_sheets = problems_only and sheets
     sheet_info: Dict[str, dict] = {}
     n_sheets = n_dropped = 0
@@ -769,6 +771,7 @@ def run(dataset: Path, templates: Path, out: Path, max_lag: int = 60, t_step: in
             if not probs:
                 no_problems.append(vid)
                 continue
+            ev_probs += probs
         t0 = time.time()
         meta, crops, emb = load_video(dataset, vid, tfile, f"{split_name}/{vid}")
         fps_meta = (meta.get("crop_params") or {}).get("effective_fps")
@@ -783,14 +786,18 @@ def run(dataset: Path, templates: Path, out: Path, max_lag: int = 60, t_step: in
                 rows_w.writerow({"video": vid, "set": split_name, **r})
             status += [{"video_id": vid, "set": split_name, **x} for x in st]
             if make_sheets:
-                sh = lag_sheets.write_video_sheets(
-                    out, vid, probs, crops, emb, rows, max_lag=max_lag, queries_mode=queries, model=model, n_queries=sheet_queries,
-                    videos_dir=Path(videos_dir).resolve() if videos_dir else None,
-                    annotation_dir=Path(annotation_dir).resolve() if annotation_dir else None, vindex=vindex,
-                    budget=None if max_sheets is None else max_sheets - n_sheets)
-                n_sheets += sh["n"]
-                n_dropped += sh["dropped"]
-                sheet_info[vid] = {"n": sh["n"], "dropped": sh["dropped"], "note": sh["note"]}
+                try:
+                    sh = lag_sheets.write_video_sheets(
+                        out, vid, probs, crops, emb, rows, max_lag=max_lag, queries_mode=queries, model=model, n_queries=sheet_queries,
+                        videos_dir=Path(videos_dir).resolve() if videos_dir else None,
+                        annotation_dir=Path(annotation_dir).resolve() if annotation_dir else None, vindex=vindex,
+                        budget=None if max_sheets is None else max_sheets - n_sheets)
+                    n_sheets += sh["n"]
+                    n_dropped += sh["dropped"]
+                    sheet_info[vid] = {"n": sh["n"], "dropped": sh["dropped"], "note": sh["note"]}
+                except SHEET_ERRORS as e:
+                    sheet_info[vid] = {"n": 0, "dropped": 0, "note": "", "error": str(e)}
+                    print(f"[temporal] WARNING {vid}: sheets not written: {e}", file=sys.stderr, flush=True)
             extra = {"n_problems": len(probs), "n_queries": sum(x["n_queries"] for x in st)}
         else:
             lv = {"both": scan_video(crops, emb, fps, max_lag, t_step, edges, gate_m, gate_speed)}
@@ -815,11 +822,15 @@ def run(dataset: Path, templates: Path, out: Path, max_lag: int = 60, t_step: in
     res = {"total": summarise(total["both"]), "sets": {k: summarise(v["both"]) for k, v in sorted(sets.items())}, "videos": videos,
            "videos_evaluated": [v["video_id"] for v in videos], "videos_skipped": skipped, "videos_no_problems": no_problems,
            "per_set_videos": {k: sum(v["set"] == k for v in videos) for k in sets}, "d_bins": dbins}
+    res["sheets"] = {"enabled": make_sheets, "off_reason": "`--no-sheets`" if problems_only else "sheets exist only with `--problems-only`",
+                     "dir": "sheets", "n": n_sheets, "dropped": n_dropped, "videos": sheet_info,
+                     "n_problems": sum(x["n_problems"] for x in videos if "n_problems" in x),
+                     "skip_text": f"no query crop at T-1..T-{max_lag} of an involved hypothesis, or no crop at T"}
     if problems_only:
+        res["event_check_line"] = event_check.no_change_line(ev_probs)
         res["by_type"] = {g: {"total": summarise(total[g]), "sets": {k: summarise(v[g]) for k, v in sorted(sets.items())}}
                           for g in EVENT_TYPES}
         res["problem_status"] = status
-        res["sheets"] = {"enabled": make_sheets, "dir": "sheets", "n": n_sheets, "dropped": n_dropped, "videos": sheet_info}
     cfg = {"max_lag": max_lag, "t_step": None if problems_only else t_step, "d_bin_edges": edges, "dbins": dbins, "gate_m": gate_m,
            "gate_speed_mps": gate_speed, "plots": make_plots, "hist_bins": HIST_BINS, "scopes": list(SCOPES),
            "dataset": str(dataset.resolve()), "templates": str(templates.resolve()),
@@ -889,6 +900,7 @@ def main(argv=None) -> int:
         print("WARNING: the context panel of the sheets needs both --videos-dir and --annotation-dir; the sheets get no panel", file=sys.stderr)
     r = run(a.dataset, a.templates, a.out, a.max_lag, a.t_step, a.d_bins, a.gate_m, a.gate_speed_mps, not a.no_plots,
             a.problems_only, a.queries or "involved", not a.no_sheets, a.sheet_queries or 6, a.max_sheets, a.videos_dir, a.annotation_dir)
+    print(no_sheets_line(r["sheets"]) or f"sheets: {r['sheets']['n']} in {a.out / 'sheets'}")
     print(f"{headline(r)} out={a.out}")
     return 0
 

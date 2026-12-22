@@ -32,6 +32,12 @@ experiments/   one folder per run + LOG.md
 reports/       phase reports
 ```
 
+## Encoders
+OSNet, TransReID, CLIP-ReID and FastReID (SBS R50-ibn, VeRi-776) are used with `--encoder encoders.<name>:encode`; setup, download script and the no-internet route are in `docs/ENCODERS.md`.
+
+## Swap events
+The swaps file lists two entries per swap (last frame with the old GT label, first frame with the new one); a swap problem is one pair, T = the first new frame (`problems_version` 2). A track set built before that is migrated without new crops or templates: `docs/FULL_EVAL.md` section 3.3.
+
 ## Notes
 - Datasets are not stored in version control. Check licences before use (some vehicle re-ID sets are non-commercial).
 - No NVIDIA GPU was detected in the current environment; training needs a GPU machine.

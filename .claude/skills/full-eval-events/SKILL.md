@@ -16,6 +16,7 @@ python -m problem_extractor.event_eval \
 ```
 `--out` must be a **new** folder (an existing `report.md` is refused). Options: `--window N` (default `window_frames` of
 `meta.json`; 60 with a warning in the report if absent), `--topk 5`, `--no-sheets` (skip the images, faster).
+If no sheet is written, the report and stdout say `no sheets written, reason: ...`.
 
 ## Definitions (docs/FULL_EVAL.md section 4)
 
@@ -28,3 +29,12 @@ python -m problem_extractor.event_eval \
 
 Cautions: read the "scored / queries" line first; the query identity is a majority vote over the window while the gates start
 from the last crop (a mixed window can lose its true match to a gate); the motion radius does not grow with the gap.
+
+## After the swap fix (`problems_version` 2): old outputs are wrong
+
+A swap's T is now the first frame with the new label (the swaps file has two entries per event, last old frame and first new frame). An
+events output made on a track set from before that has swap problems at the wrong frame (half of them without a label change). The report line
+`Check from the labels: events whose labels do not change at T: n (ids ...)` names them; `N swap problems have no event_check` means the track set is old.
+Migrate without new crops or templates (sequence in `full-eval-run`, "Old track set"): regenerate the problems (`python -m problem_extractor --config <yaml> --dry_run`),
+`python -m problem_extractor.track_dataset --config <yaml> --refresh-events`, then delete `<work>/events/<model>__<preproc>` and rerun the step (full_eval stops with `track set changed since this report: delete <dir> and rerun` while an old report is there)
+(`python -m problem_extractor.full_eval ... --steps events`, or this script with a new `--out`). The templates are not recomputed.

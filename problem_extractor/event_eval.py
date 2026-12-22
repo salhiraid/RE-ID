@@ -27,6 +27,8 @@ import json
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from functools import reduce
+from operator import or_
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -34,6 +36,7 @@ import cv2
 import numpy as np
 import yaml
 
+from . import event_check
 from .pipeline import check_out_dir
 from .reid_problem import (BINS, MIN_NEG_FOR_TAR, VARIANTS, centre_dist, exact_auc, meta_digest,
                            pct, query_score, tar_at_far, unit)
@@ -77,6 +80,8 @@ class Crop:
     position: Optional[Tuple[float, float]]      # road (m), None unless position_reliable
     distance: Optional[float]                    # from the camera (m), None unless position_reliable
     n_visible: Optional[int]
+    occluded: Optional[bool] = None              # the annotation's occluded flag (None = unknown)
+    vis: Optional[int] = None                    # visible keypoints as a bit mask (bit k = keypoint k visible); None = no keypoint information
 
 
 @dataclass
@@ -116,9 +121,13 @@ def load_video(dataset: Path, vid: str, tpl_file: Path, where: str):
             pos = c.get("position_road_m") if c.get("position_reliable") else None
             kp = c.get("keypoints")
             ident = c.get("identity_id")
+            idx = (kp or {}).get("visible_indices")
+            if idx is None and kp and kp.get("visible") is not None:
+                idx = [k for k, v in enumerate(kp["visible"]) if v]
             crops[uid] = Crop(uid, paths[uid], int(c["frame"]), hypo, None if ident is None else str(ident),
                               tuple(c["bbox"]), (float(pos[0]), float(pos[1])) if pos else None,
-                              c.get("distance_m") if pos else None, int(kp["n_visible"]) if kp else None)
+                              c.get("distance_m") if pos else None, int(kp["n_visible"]) if kp else None, c.get("occluded_annot"),
+                              None if idx is None else reduce(or_, (1 << int(k) for k in idx), 0))
     return meta, crops, emb
 
 
@@ -148,7 +157,7 @@ def col(scope: str, metric: str, variant: str, setting: str) -> str:
 
 def new_row(vid: str, prob: dict, hypo: int) -> dict:
     row = {"video_id": vid, "set": "", "problem_id": prob["problem_id"], "type": prob["type"], "frame": prob["frame"], "hypo": hypo,
-           "identity": None, "status": SCOPE_NO_CROP, "base": SCOPE_NO_CROP, "n_query_crops": 0, "lost": False, "kalman": False,
+           "identity": None, "event_status": (prob.get("event_check") or {}).get("status"), "status": SCOPE_NO_CROP, "base": SCOPE_NO_CROP, "n_query_crops": 0, "lost": False, "kalman": False,
            "last_frame": None, "last_distance_m": None, "road_allowed_m": None, "dist_bin": "unknown", "kp_bin": "unknown",
            "own_at_T_is_positive": None, "top1_is_own": None}
     for sc in SCOPES:
@@ -308,7 +317,7 @@ def draw_sheet(prob: dict, qs: List[Query], topk: int, tile: int = 104) -> np.nd
     scope minus_own (no gate); the line of the query says whether the own crop would be top-1 in scope all."""
     pad, cols = 6, MAX_HISTORY_TILES + topk
     tiles = _Tiles(tile)
-    lines = [f"{prob['problem_id']}  type={prob['type']}  T={prob['frame']}  hypotheses {prob['hypo_ids']}  GT ids {prob['gt_ids']}"
+    lines = [f"{prob['problem_id']}  type={prob['type']}  {event_check.t_text(prob)}  hypotheses {prob['hypo_ids']}  GT ids {prob['gt_ids']}"
              f"  gallery=minus_own" + (f"  note: {prob['note']}" if prob.get("note") else "")]
     for s in SETTINGS:
         res = ", ".join(f"h{q.row['hypo']} " + ("top-1 hit" if q.row[col("minus_own", "top1", "mean", s)] else "miss")
@@ -346,6 +355,29 @@ def draw_sheet(prob: dict, qs: List[Query], topk: int, tile: int = 104) -> np.nd
             _put(canvas, ("POS " if flag else "NEG " if flag is not None else "?? ") + ("out:" + "+".join(out) if out else "in gates"),
                  (x + 1, y0 + tile + 24), 0.36, ORANGE if out else (90, 90, 90))
     return canvas
+
+
+SHEET_ERRORS = (RuntimeError, OSError, cv2.error)   # a sheet that cannot be written is reported, it does not stop the evaluation
+
+
+def no_sheets_line(sh: dict) -> Optional[str]:
+    """`no sheets written, reason: ...` (report and stdout of the three evaluations) when sh["n"] == 0, else None.
+    sh = {"enabled", "off_reason", "n", "dropped", "videos": {video: {"n", "dropped", "error"?}}, "n_problems"?, "skip_text"?}
+    (n_problems = problems with an event frame in the evaluated videos, skip_text = why such a problem gets no sheet)."""
+    if sh["n"]:
+        return None
+    errors = [f"{v}: {x['error']}" for v, x in sh["videos"].items() if x.get("error")]
+    if not sh["enabled"]:
+        why = sh["off_reason"]
+    elif errors:
+        why = "write errors (" + "; ".join(errors[:3]) + (f"; ... {len(errors) - 3} more" if len(errors) > 3 else "") + ")"
+    elif sh["dropped"]:
+        why = f"all {sh['dropped']} dropped by --max-sheets"
+    elif sh.get("n_problems"):
+        why = f"{sh['n_problems']} problems with an event frame, all skipped: {sh['skip_text']}"
+    else:
+        why = "no swap / switch problem with an event frame in the evaluated videos"
+    return f"no sheets written, reason: {why}"
 
 
 def write_sheets(out: Path, vid: str, items: List[Tuple[dict, List[Query]]], topk: int) -> None:
@@ -419,7 +451,8 @@ def write_report(out: Path, res: dict, cfg: dict) -> None:
         f"{cfg['gate_road_m']} m + {cfg['gate_road_speed_mps']} m/s x (T - last query frame) / fps.", "",
         f"Videos evaluated: {len(res['videos_evaluated'])}. Videos with swap / switch problems but no template (not in the split), "
         f"skipped: {len(res['videos_skipped'])}" + (f" ({', '.join(res['videos_skipped'])})" if res["videos_skipped"] else "") + ". "
-        f"Problems evaluated: {res['n_problems']}. Problems without an event frame (switch whose h2 has no box): {res['n_no_frame']}.", "",
+        f"Problems evaluated: {res['n_problems']}. Problems without an event frame (switch whose h2 has no box): {res['n_no_frame']}. "
+        f"Check from the labels: {res['event_check_line']} (still scored; column `event_status` of event_results.csv).", "",
         "## Headline: gallery scope minus_own", "",
         f"Gallery = {SCOPE_TEXT['minus_own']}. Queries: {ov['n_queries']}. Scored (the gallery has a candidate with the query "
         f"identity): {ov['n_scored']}. Skipped: {skipped_text(ov)}.", "",
@@ -450,6 +483,9 @@ def write_report(out: Path, res: dict, cfg: dict) -> None:
             rows.append([name, m["n_queries"], m["n_scored"]] + [rate(st[s]["top1_mean"], m["n_scored"]) for s in SETTINGS]
                         + [auc_str(st["none"])])
         lines += table(["group", "queries", "scored"] + [f"top-1 {SETTING_LABEL[s]}" for s in SETTINGS] + ["AUC"], rows)
+    sh = res["sheets"]
+    lines += ["", "## Sheets", "", no_sheets_line(sh) or f"{sh['n']} sheets in `sheets/<video>/<problem_id>.jpg` (index: `sheets/<video>/index.md`)."]
+    lines += [f"- {v}: sheets not written ({x['error']})" for v, x in sh["videos"].items() if x.get("error")]
     lines += ["", "## Definitions", "",
               "- Query: one per involved hypothesis h (listed twice = once) of a swap / switch problem with a frame T. Query crops = "
               f"crops of h (all segments) with T - {cfg['window']} <= frame < T (strictly before T). Skipped: '{SCOPE_NO_CROP}', '{SCOPE_NO_ID}'.",
@@ -495,7 +531,9 @@ def run(dataset: Path, templates: Path, out: Path, gate_radius: float = 100.0, g
     rows: List[dict] = []
     per_video: List[dict] = []
     evaluated, skipped, windows = [], [], set()
+    sheet_info: Dict[str, dict] = {}
     n_problems = n_no_frame = n_with_problems_key = 0
+    ev_probs: List[dict] = []
     fallback = False
     for vid in ids:
         if vid not in tpl_files:   # only the problem list is needed to name the skipped videos
@@ -507,6 +545,7 @@ def run(dataset: Path, templates: Path, out: Path, gate_radius: float = 100.0, g
         split_name, tfile = tpl_files[vid]
         meta, crops, emb = load_video(dataset, vid, tfile, f"{split_name}/{vid}")
         n_with_problems_key += "problems" in meta
+        ev_probs += [p for p in meta.get("problems", []) if p["type"] in EVENT_TYPES and p.get("frame") is not None]
         w = window if window is not None else meta.get("window_frames")
         fallback |= w is None
         w = DEFAULT_WINDOW if w is None else int(w)
@@ -523,13 +562,20 @@ def run(dataset: Path, templates: Path, out: Path, gate_radius: float = 100.0, g
         per_video.append({"video_id": vid, "set": split_name, "n_problems": len(items), "n_problems_no_frame": len(no_frame),
                           **flat("", metrics(vrows))})
         if sheets and items:
-            write_sheets(out, vid, items, topk)
+            try:
+                write_sheets(out, vid, items, topk)
+                sheet_info[vid] = {"n": len(items), "dropped": 0}
+            except SHEET_ERRORS as e:
+                sheet_info[vid] = {"n": 0, "dropped": 0, "error": str(e)}
+                print(f"[events] WARNING {vid}: sheets not written: {e}", file=sys.stderr, flush=True)
         del meta, crops, emb, items
     if not n_with_problems_key:
         raise SystemExit(f"{dataset} has no `problems` in its meta.json: build it with the track dataset v2 (docs/FULL_EVAL.md section 3)")
     res = {"overall": metrics(rows), "scopes": {sc: metrics(rows, sc) for sc in SCOPES}, "breakdowns": breakdowns(rows),
            "windows": sorted(windows), "videos_evaluated": evaluated, "videos_skipped": skipped,
-           "n_problems": n_problems, "n_no_frame": n_no_frame}
+           "n_problems": n_problems, "n_no_frame": n_no_frame, "event_check_line": event_check.no_change_line(ev_probs),
+           "sheets": {"enabled": sheets, "off_reason": "`--no-sheets`", "dir": "sheets", "n": sum(x["n"] for x in sheet_info.values()),
+                      "dropped": 0, "videos": sheet_info}}
     for name, m in [(f"TOTAL {k}", m) for k, m in res["breakdowns"]["set"].items()] + [("TOTAL", res["overall"])]:
         per_video.append({"video_id": name, **flat("", m)})
     cfg = {"window": "/".join(map(str, sorted(windows))) or str(DEFAULT_WINDOW),
@@ -577,6 +623,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-sheets", action="store_true")
     a = ap.parse_args(argv)
     r = run(a.dataset, a.templates, a.out, a.gate_radius_px, a.gate_road_m, a.topk, not a.no_sheets, a.window, a.gate_road_speed_mps)
+    print(no_sheets_line(r["sheets"]) or f"sheets: {r['sheets']['n']} in {a.out / 'sheets'}")
     print(f"{headline(r)} out={a.out}")
     return 0
 

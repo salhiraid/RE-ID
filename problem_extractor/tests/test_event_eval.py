@@ -421,8 +421,41 @@ class OtherCasesTest(unittest.TestCase):
         data, tdir = self.tmp / "ts", self.tmp / "t"
         emb = write_video(data, "v1", make_meta(), PROBLEMS, with_images=False)
         write_templates(data, tdir, "v1", emb)
-        ee.run(data, tdir, self.tmp / "out", sheets=False)
+        res = ee.run(data, tdir, self.tmp / "out", sheets=False)
         self.assertFalse((self.tmp / "out" / "sheets").exists())
+        self.assertFalse(res["sheets"]["enabled"])
+
+    def test_no_sheets_line_report_and_stdout(self):
+        data, tdir = self.tmp / "ts", self.tmp / "t"
+        emb = write_video(data, "v1", make_meta(), PROBLEMS, with_images=False)
+        write_templates(data, tdir, "v1", emb)
+        argv = ["--dataset", str(data), "--templates", str(tdir), "--out", str(self.tmp / "o1"), "--no-sheets"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ee.main(argv)
+        self.assertIn("no sheets written, reason: `--no-sheets`", out.getvalue())
+        self.assertIn("no sheets written, reason: `--no-sheets`", (self.tmp / "o1" / "report.md").read_text(encoding="utf-8"))
+
+    def test_sheet_write_error_is_reported_and_the_evaluation_goes_on(self):
+        data, tdir = self.tmp / "ts", self.tmp / "t"
+        emb = write_video(data, "v1", make_meta(), PROBLEMS, with_images=False)
+        write_templates(data, tdir, "v1", emb)
+        with mock.patch.object(ee, "write_sheets", side_effect=RuntimeError("disk full")), contextlib.redirect_stderr(io.StringIO()):
+            res = ee.run(data, tdir, self.tmp / "o2")
+        self.assertEqual(ee.no_sheets_line(res["sheets"]), "no sheets written, reason: write errors (v1: disk full)")
+        self.assertIn("no sheets written, reason: write errors (v1: disk full)", (self.tmp / "o2" / "report.md").read_text(encoding="utf-8"))
+        self.assertTrue((self.tmp / "o2" / "event_results.csv").exists())
+
+    def test_no_sheets_line_reasons(self):
+        sh = {"enabled": True, "off_reason": "`--no-sheets`", "n": 0, "dropped": 0, "videos": {}}
+        line = ee.no_sheets_line
+        self.assertIsNone(line({**sh, "n": 2}))
+        self.assertEqual(line({**sh, "enabled": False}), "no sheets written, reason: `--no-sheets`")
+        self.assertEqual(line({**sh, "dropped": 3}), "no sheets written, reason: all 3 dropped by --max-sheets")
+        self.assertEqual(line(sh), "no sheets written, reason: no swap / switch problem with an event frame in the evaluated videos")
+        self.assertEqual(line({**sh, "n_problems": 5, "skip_text": "no gallery track"}),
+                         "no sheets written, reason: 5 problems with an event frame, all skipped: no gallery track")
+        err = {f"v{i}": {"n": 0, "dropped": 0, "error": f"e{i}"} for i in range(5)}
+        self.assertEqual(line({**sh, "videos": err}), "no sheets written, reason: write errors (v0: e0; v1: e1; v2: e2; ... 2 more)")
 
     def test_videos_are_read_one_at_a_time(self):
         data, tdir = self.tmp / "ts", self.tmp / "t"

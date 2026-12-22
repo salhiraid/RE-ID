@@ -18,10 +18,10 @@ from .crops import export_video_crops, reset_video_dir
 from .inputs import (EVAL_KINDS, eval_folder, eval_ids, eval_kind_counts, find_eval_files, find_video, read_csv_ids,
                      scan_tracking, tracking_folder, video_index)
 from .parsers import parse_associations, parse_tracking, read_text
-from .problems import TYPE_ORDER, build_problems, number_problems
+from .problems import NOTE_LONE, NOTE_OLD_BEFORE_0, PROBLEMS_VERSION, TYPE_ORDER, build_problems, number_problems
 
 log = logging.getLogger("problem_extractor")
-PROBLEM_CSV_FIELDS = ["video_id", "problem_id", "type", "frame", "hypo_ids", "gt_ids"]
+PROBLEM_CSV_FIELDS = ["video_id", "problem_id", "type", "frame", "last_old_frame", "hypo_ids", "gt_ids"]
 SUMMARY_LIST_SHOWN = 10
 
 
@@ -153,7 +153,10 @@ def run(cfg: dict, config_path: Path) -> dict:
             totals[p["type"]] += 1
             all_rows.append({"video_id": vid, "problem_id": p["problem_id"], "type": p["type"],
                              "frame": "" if p["frame"] is None else p["frame"],
+                             "last_old_frame": "" if p.get("last_old_frame") is None else p["last_old_frame"],
                              "hypo_ids": ";".join(map(str, p["hypo_ids"])), "gt_ids": ";".join(map(str, p["gt_ids"]))})
+        vs["swap_unpaired"] = sum(1 for p in problems if p.get("note") == NOTE_LONE)
+        vs["swap_last_old_before_0"] = sum(1 for p in problems if p.get("note") == NOTE_OLD_BEFORE_0)
         vs["n_problems"] = len(problems)
         vs["counts"] = counts
         vs["eval_files"] = {k: (files[k].name if files[k] else None) for k in EVAL_KINDS}
@@ -229,6 +232,9 @@ def run(cfg: dict, config_path: Path) -> dict:
         "ids_processed": ids_processed, "ids_duplicate_prediction": ids_duplicate,
         "ids_eval_without_prediction": ids_eval_without_prediction,
         "ids_without_eval": ids_without_eval, "eval_kinds_unused": eval_unused,
+        "problems_version": PROBLEMS_VERSION,
+        "swap_problems_unpaired": sum(v.get("swap_unpaired", 0) for v in videos.values()),
+        "swap_last_old_before_0": sum(v.get("swap_last_old_before_0", 0) for v in videos.values()),
         "switch_problems_no_box": sum(v.get("switch_no_box", 0) for v in videos.values()),
         "switch_gt_mismatches": [{"video_id": vid, **m} for vid, v in videos.items() for m in v.get("switch_mismatches", [])],
         "videos_missing": videos_missing, "videos": videos,

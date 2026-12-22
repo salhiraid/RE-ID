@@ -6,16 +6,23 @@
       [--temporal-problems-only [--temporal-queries involved|all] [--temporal-no-sheets] [--temporal-sheet-queries 6] [--temporal-max-sheets N]] \
       [--recovery-post-frames 10] [--recovery-history-window 60] [--recovery-parts 3] [--recovery-per-part 2] \
       [--recovery-queries involved|all] [--recovery-no-sheets] [--recovery-max-sheets N] \
-      [--steps ...]
+      [--recovery-lambdas 0 0.25 0.5 1 2 4 8] [--recovery-dist-scale-px 100] [--recovery-no-distance-factor] [--recovery-no-correctability] \
+      [--recovery-direction post_query|history_query|both] \
+      [--refresh-events] [--steps ...]
 
 A step whose output exists is skipped and says so; nothing is deleted or overwritten (the track set is built with
 overwrite false whatever the config says; an unfinished track set, one without summary.json, is resumed). Several models
 can share one --work: the split is made once, templates and kit results are per model, the comparison is rebuilt over
 all evaluated models. Work dir and out_dir must be outside any git repository.
+
+A track set written before problems_version 2 (swap = one problem per (last old frame, first new frame) pair) is refused with the
+command to run; --refresh-events does it (rewrites only events / problems / summary of the track set, no crops, templates stay
+valid), after the problems were regenerated (docs/FULL_EVAL.md section 3.3).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from dataclasses import dataclass
@@ -28,7 +35,9 @@ from . import event_eval, recovery_eval, temporal_eval
 from .inputs import load_config
 from .pipeline import check_out_dir
 from .pipeline import run as run_problems
-from .reid_problem import KIT
+from .problems import PROBLEMS_VERSION
+from .reid_problem import KIT, meta_digest
+from .track_dataset import PROBLEMS_HINT, REFRESH_HINT, counts_line, refresh_events, stale_videos
 from .track_dataset import run as run_tracks
 from reid_data import load_dataset_with_info  # noqa: E402  (the kit is on sys.path after the reid_problem import)
 from reid_eval.common import read_json  # noqa: E402
@@ -72,6 +81,12 @@ class Ctx:
     recovery_queries: str = "involved"
     recovery_sheets: bool = True
     recovery_max_sheets: Optional[int] = None
+    recovery_lambdas: tuple = recovery_eval.DEFAULT_LAMBDAS
+    recovery_dist_scale_px: float = recovery_eval.DIST_SCALE_PX
+    recovery_distance_factor: bool = True
+    recovery_correctability: bool = True
+    recovery_direction: str = "post_query"
+    refresh_events: bool = False
 
     @property
     def problems_dir(self) -> Path:
@@ -115,26 +130,49 @@ def need(path: Path, step: str) -> None:
         raise SystemExit(f"{path} is missing: run the '{step}' step first")
 
 
+def check_problems_current(c: Ctx) -> None:
+    """Refuse problems.json files that are not problems_version 2 (swap problems built per swaps-file entry)."""
+    old = [f.parent.name for f in sorted(c.problems_dir.glob("*/problems.json"))
+           if any(p.get("problems_version") != PROBLEMS_VERSION for p in json.loads(f.read_text(encoding="utf-8")))]
+    if old:
+        raise SystemExit(f"problems: {len(old)} problems.json in {c.problems_dir} are not problems_version {PROBLEMS_VERSION} "
+                         f"(first: {', '.join(old[:5])}): a swap was one problem per swaps-file entry, two per event. Regenerate: "
+                         f"{PROBLEMS_HINT}, then {REFRESH_HINT} (docs/FULL_EVAL.md section 3.3)")
+
+
 def step_problems(c: Ctx) -> Tuple[bool, str]:
     if c.cfg.get("problems_dir"):  # given by the user: used as it is, never written
         found = sorted(c.problems_dir.glob("*/problems.json"))
         if not found:
             raise SystemExit(f"problems_dir {c.problems_dir} has no <id>/problems.json: fix it or unset problems_dir "
                              f"(full_eval then writes {c.out / 'problems'})")
+        check_problems_current(c)
         return True, f"problems_dir {c.problems_dir} has {len(found)} problems.json"
     marker = c.problems_dir / "summary.json"
     if marker.exists():
+        check_problems_current(c)
         return True, f"{marker} exists"
     s = run_problems({**c.cfg, "dry_run": True}, c.config_path)
-    return False, f"{s['n_videos']} videos, {s['n_problems']} problems {s['by_type']} -> {c.out / 'problems'}"
+    return False, (f"{s['n_videos']} videos, {s['n_problems']} problems {s['by_type']} (swap problems: one per last-old / first-new "
+                   f"pair, lone entries: {s['swap_problems_unpaired']}) -> {c.out / 'problems'}")
+
+
+def event_check_note(s: dict) -> str:
+    """The event counts of the tracks step (and the swaps without a label change at T, by problem id)."""
+    ec = s.get("event_check")
+    if ec is None:
+        return "\n  event_check: none (track set from before it existed)"
+    ids = ec["swap"]["no_change_ids"]
+    return f"\n  {counts_line(s)}" + (f"\n  swaps without label change at T: {', '.join(ids)}" if ids else "")
 
 
 def step_tracks(c: Ctx) -> Tuple[bool, str]:
     marker = c.track_set / "summary.json"
     if marker.exists():
-        return True, f"{marker} exists"
+        return True, f"{marker} exists" + event_check_note(json.loads(marker.read_text(encoding="utf-8")))
     s = run_tracks({**c.cfg, "overwrite": False, "resume": True})
-    return False, f"{len(s['videos'])} videos, {s['n_tracks']} tracks, {s['n_crops']} crops, {len(s['errors'])} errors -> {c.track_set}"
+    return False, (f"{len(s['videos'])} videos, {s['n_tracks']} tracks, {s['n_crops']} crops, {len(s['errors'])} errors -> {c.track_set}"
+                   + event_check_note(s))
 
 
 def step_split(c: Ctx) -> Tuple[bool, str]:
@@ -181,6 +219,20 @@ def step_eval(c: Ctx) -> Tuple[bool, str]:
     return False, f"{len(res['results'])} model(s) evaluated, comparison {comparison}"
 
 
+def sheets_note(r: dict) -> str:
+    """The `no sheets written, reason: ...` line of an evaluation, for the step message ('' when sheets were written)."""
+    line = event_eval.no_sheets_line(r["sheets"]) if "sheets" in r else None
+    return f"\n  {line}" if line else ""
+
+
+def check_fresh(c: Ctx, step: str, folder: Path, old: dict) -> None:
+    """A finished report was computed from the track set as it was then (config.yaml `meta_sha256`): refuse when meta.json changed since
+    (e.g. --refresh-events) or the config has no digest (written before this check)."""
+    if old.get("meta_sha256") != meta_digest(c.track_set):
+        raise SystemExit(f"{step}: track set changed since this report ({folder}; its config.yaml has "
+                         f"{'another' if old.get('meta_sha256') else 'no'} meta_sha256): delete {folder} and rerun")
+
+
 def step_events(c: Ctx) -> Tuple[bool, str]:
     need(c.templates / c.label / "manifest.json", "templates")
     gates = {"gate_radius_px": c.gate_radius_px, "gate_road_m": c.gate_road_m, "gate_road_speed_mps": c.gate_road_speed_mps}
@@ -190,10 +242,11 @@ def step_events(c: Ctx) -> Tuple[bool, str]:
         if diff:
             raise SystemExit(f"events: {c.events} exists with other gate options (old, new): {diff}. The old report is kept and "
                              f"would not match: use a new --work, or run problem_extractor.event_eval standalone with a new --out")
+        check_fresh(c, "events", c.events, old)
         return True, f"{c.events / 'report.md'} exists"
     r = event_eval.run(c.track_set, c.templates / c.label, c.events, c.gate_radius_px, c.gate_road_m,
                        gate_road_speed=c.gate_road_speed_mps)
-    return False, f"{r['n_problems']} problems, {event_eval.headline(r)} -> {c.events}"
+    return False, f"{r['n_problems']} problems, {event_eval.headline(r)} -> {c.events}" + sheets_note(r)
 
 
 def step_temporal(c: Ctx) -> Tuple[bool, str]:
@@ -215,37 +268,62 @@ def step_temporal(c: Ctx) -> Tuple[bool, str]:
         if diff:
             raise SystemExit(f"temporal: {c.temporal} exists with other options (old, new): {diff}. The old report is kept and "
                              f"would not match: use a new --work, or run problem_extractor.temporal_eval standalone with a new --out")
+        check_fresh(c, "temporal", c.temporal, old)
         return True, f"{c.temporal / 'report.md'} exists"
     r = temporal_eval.run(c.track_set, c.templates / c.label, c.temporal, max_lag=c.max_lag, t_step=c.t_step,
                           gate_m=c.gate_road_m, gate_speed=c.gate_road_speed_mps, d_bins=c.d_bins, **extra)
-    return False, f"{temporal_eval.headline(r)} -> {c.temporal}"
+    return False, f"{temporal_eval.headline(r)} -> {c.temporal}" + sheets_note(r)
 
 
 def step_recovery(c: Ctx) -> Tuple[bool, str]:
     need(c.templates / c.label / "manifest.json", "templates")
     opts = {"post_frames": c.recovery_post_frames, "history_window": c.recovery_history_window, "parts": c.recovery_parts,
             "per_part": c.recovery_per_part, "queries": c.recovery_queries, "gate_m": c.gate_road_m, "gate_speed_mps": c.gate_road_speed_mps,
-            "sheets": c.recovery_sheets, "max_sheets": c.recovery_max_sheets}
+            "sheets": c.recovery_sheets, "max_sheets": c.recovery_max_sheets, "lambdas": [float(l) for l in c.recovery_lambdas],
+            "dist_scale_px": float(c.recovery_dist_scale_px), "distance_factor": c.recovery_distance_factor,
+            "correctability": c.recovery_correctability, "direction": c.recovery_direction}
     if (c.recovery / "report.md").exists():
         old = yaml.safe_load((c.recovery / "config.yaml").read_text(encoding="utf-8")) if (c.recovery / "config.yaml").exists() else {}
+        old.setdefault("direction", "post_query")                   # folders written before the option existed were post_query
         diff = {k: (old.get(k), v) for k, v in opts.items() if old.get(k) != v}
         if diff:
             raise SystemExit(f"recovery: {c.recovery} exists with other options (old, new): {diff}. The old report is kept and "
                              f"would not match: use a new --work, or run problem_extractor.recovery_eval standalone with a new --out")
+        check_fresh(c, "recovery", c.recovery, old)
         return True, f"{c.recovery / 'report.md'} exists"
     r = recovery_eval.run(c.track_set, c.templates / c.label, c.recovery, post_frames=c.recovery_post_frames,
                           history_window=c.recovery_history_window, parts=c.recovery_parts, per_part=c.recovery_per_part,
                           queries=c.recovery_queries, gate_m=c.gate_road_m, gate_speed=c.gate_road_speed_mps, sheets=c.recovery_sheets,
-                          max_sheets=c.recovery_max_sheets,
-                          videos_dir=Path(c.cfg["videos_dir"]).resolve() if c.cfg.get("videos_dir") else None,
+                          max_sheets=c.recovery_max_sheets, lambdas=c.recovery_lambdas, dist_scale_px=c.recovery_dist_scale_px,
+                          distance_factor=c.recovery_distance_factor, make_correctability=c.recovery_correctability,
+                          direction=c.recovery_direction, videos_dir=Path(c.cfg["videos_dir"]).resolve() if c.cfg.get("videos_dir") else None,
                           annotation_dir=Path(c.cfg["annotation_dir"]).resolve() if c.cfg.get("annotation_dir") else None)
-    return False, f"{recovery_eval.headline(r)} -> {c.recovery}"
+    return False, f"{recovery_eval.headline(r)} -> {c.recovery}" + sheets_note(r)
 
 
 def run(c: Ctx, steps: List[str]) -> None:
     check_out_dir(c.out)
     check_out_dir(c.work)
     c.work.mkdir(parents=True, exist_ok=True)
+    if (c.track_set / "summary.json").exists():
+        old = stale_videos(c.track_set)
+        if old and not c.refresh_events:
+            raise SystemExit(f"track set {c.track_set}: {len(old)} video(s) were written before problems_version {PROBLEMS_VERSION} "
+                             f"(first: {', '.join(old[:5])}); their events (swap event frame) are out of date. The crops and the templates "
+                             f"stay valid. After regenerating the problems ({PROBLEMS_HINT}) run: {REFRESH_HINT} "
+                             f"(or add --refresh-events here), then delete the old events / temporal / temporal_problems / recovery "
+                             f"folders of each model in {c.work} and rerun those steps (docs/FULL_EVAL.md section 3.3)")
+        if c.refresh_events:
+            check_problems_current(c)
+            print(f"[refresh-events] done: events of {len(list((c.track_set / 'videos').glob('*/meta.json')))} videos"
+                  + event_check_note(refresh_events(c.cfg)), flush=True)
+            old_dirs = sorted(str(d) for k in ("events", "temporal", "temporal_problems", "recovery")
+                              for d in (c.work / k).glob("*") if (d / "report.md").exists())
+            if old_dirs:
+                print("[refresh-events] now delete the old events / temporal / recovery folders of every model (they are computed from the "
+                      "old events and are refused until deleted), then rerun the steps: " + ", ".join(old_dirs), flush=True)
+    elif c.refresh_events:
+        raise SystemExit(f"--refresh-events: {c.track_set} has no summary.json (no finished track set to refresh)")
     for name in (s for s in STEPS if s in steps):
         skipped, msg = getattr(sys.modules[__name__], f"step_{name}")(c)
         print(f"[{name}] {'skipped: ' if skipped else 'done: '}{msg}", flush=True)
@@ -261,7 +339,7 @@ def run(c: Ctx, steps: List[str]) -> None:
         print(f"  lag sheets:         {c.temporal / 'sheets'}/<video>/index.md")
     print(f"  recovery report:    {c.recovery / 'report.md'}")
     if c.recovery_sheets:
-        print(f"  recovery sheets:    {c.recovery / 'sheets'}/<video>/index.md")
+        print(f"  recovery sheets:    {c.recovery / ('<direction>' if c.recovery_direction == 'both' else '') / 'sheets'}/<video>/index.md")
 
 
 def main(argv=None) -> int:
@@ -298,6 +376,17 @@ def main(argv=None) -> int:
     ap.add_argument("--recovery-queries", choices=["involved", "all"], default="involved", help="recovery: post-event crops of the involved or of all hypotheses")
     ap.add_argument("--recovery-no-sheets", action="store_true", help="recovery: no per-problem sheets")
     ap.add_argument("--recovery-max-sheets", type=temporal_eval.positive_int, default=None, help="recovery: write at most this many sheets")
+    ap.add_argument("--recovery-lambdas", type=float, nargs="+", default=list(recovery_eval.DEFAULT_LAMBDAS),
+                    help="recovery: lambdas of the fused score (cosine - lambda * d_px / scale); 0 = cosine only")
+    ap.add_argument("--recovery-dist-scale-px", type=float, default=recovery_eval.DIST_SCALE_PX, help="recovery: pixels that cost 1.0 of cosine at lambda = 1")
+    ap.add_argument("--recovery-no-distance-factor", action="store_true", help="recovery: skip the variants dist / fused")
+    ap.add_argument("--recovery-no-correctability", action="store_true", help="recovery: skip correctability/ (statistics, plots, example montages)")
+    ap.add_argument("--recovery-direction", choices=[*recovery_eval.DIRECTIONS, "both"], default="post_query",
+                    help="recovery: post_query = post-event crops against the history tracks; history_query = history tracks against the post-event tracks; "
+                         "both = each into <recovery dir>/<direction>/ and a comparison report.md")
+    ap.add_argument("--refresh-events", action="store_true",
+                    help="existing track set from before problems_version 2: rewrite its events / problems / summary from the regenerated "
+                         "problems.json (no crops are cut, templates stay valid); old events / temporal / recovery folders must then be rerun")
     ap.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
     a = ap.parse_args(argv)
     if not 0 < a.val_frac < 1:
@@ -315,7 +404,9 @@ def main(argv=None) -> int:
             Path(cfg["out_dir"]).resolve(), a.work.resolve(), a.gate_radius_px, a.gate_road_m, a.gate_road_speed_mps,
             a.max_lag, a.t_step, tuple(a.d_bins), a.temporal_problems_only, a.temporal_queries or "involved", not a.temporal_no_sheets,
             a.temporal_sheet_queries or 6, a.temporal_max_sheets, a.recovery_post_frames, a.recovery_history_window, a.recovery_parts,
-            a.recovery_per_part, a.recovery_queries, not a.recovery_no_sheets, a.recovery_max_sheets)
+            a.recovery_per_part, a.recovery_queries, not a.recovery_no_sheets, a.recovery_max_sheets, tuple(a.recovery_lambdas),
+            a.recovery_dist_scale_px, not a.recovery_no_distance_factor, not a.recovery_no_correctability, a.recovery_direction,
+            a.refresh_events)
     run(c, a.steps)
     return 0
 

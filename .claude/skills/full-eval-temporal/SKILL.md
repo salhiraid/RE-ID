@@ -74,6 +74,7 @@ annotation boxes (dashed, `GT<id>`); without them the sheet says so. A gallery o
 (`<problem>.jpg`, `<problem>_p2.jpg`, ...; part 1 = involved hypotheses first, then the columns with the highest cosine over the rows; the
 marks, ranks and the row text "top1 in cross p2" refer to the whole gallery; `index.md` lists the parts). Tiles are never smaller than 80 px.
 `--max-sheets` reports how many sheets were dropped by the cap. Contract: `docs/FULL_EVAL.md` 4b.2.
+No sheet written (`--no-sheets`, no `--problems-only`, write errors, ...): report and stdout say `no sheets written, reason: ...`.
 
 ## Reading notes
 
@@ -87,3 +88,12 @@ marks, ranks and the row text "top1 in cross p2" refer to the whole gallery; `in
 - Top-1 is per query and reported per lag and overall, not per d-bin. The headline is the **ungated** cross_track AUC / top-1; the
   distance gate is an untuned diagnostic: a query whose candidates or positives are all gated out is a miss (n is unchanged), ties go
   to the lowest hypothesis id.
+
+## After the swap fix (`problems_version` 2): old outputs are wrong
+
+A swap's T is now the first frame with the new label (the swaps file has two entries per event, last old frame and first new frame). An
+temporal output made on a track set from before that has swap problems at the wrong frame (half of them without a label change). The report line
+`Check from the labels: events whose labels do not change at T: n (ids ...)` names them; `N swap problems have no event_check` means the track set is old.
+Migrate without new crops or templates (sequence in `full-eval-run`, "Old track set"): regenerate the problems (`python -m problem_extractor --config <yaml> --dry_run`),
+`python -m problem_extractor.track_dataset --config <yaml> --refresh-events`, then delete `<work>/temporal/<model>__<preproc>` and `<work>/temporal_problems/<model>__<preproc>` and rerun the step (full_eval stops with `track set changed since this report: delete <dir> and rerun` while an old report is there)
+(`python -m problem_extractor.full_eval ... --steps temporal [--temporal-problems-only]`, or this script with a new `--out`). The templates are not recomputed.
