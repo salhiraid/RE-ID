@@ -1,10 +1,10 @@
 # Encoders for the evaluation kit
 
-Three encoders produce the embeddings that `reid_eval_kit/export_templates.py` reads (see `reid_eval_kit/TEMPLATE_FORMAT.md`).
-Code: `encoders/osnet.py`, `encoders/transreid.py`, `encoders/clipreid.py`, shared helpers in `encoders/common.py`.
+Four encoders produce the embeddings that `reid_eval_kit/export_templates.py` reads (see `reid_eval_kit/TEMPLATE_FORMAT.md`).
+Code: `encoders/osnet.py`, `encoders/transreid.py`, `encoders/clipreid.py`, `encoders/fastreid.py`, shared helpers in `encoders/common.py`.
 Each one is used through `--encoder encoders.<name>:encode`, with the study folder on `PYTHONPATH`.
 
-Common to all three: input 256x128 (H x W), RGB, PIL bicubic resize (aspect ratio not kept), the crop is already cut by the exporter
+Common to osnet, transreid and clipreid (fastreid has its own preprocessing, see its section): input 256x128 (H x W), RGB, PIL bicubic resize (aspect ratio not kept), the crop is already cut by the exporter
 (`letterbox` or `unpad_stretch`). The output is the raw feature (no L2 normalisation; the evaluation normalises).
 
 ## Environment variables
@@ -13,7 +13,7 @@ Common to all three: input 256x128 (H x W), RGB, PIL bicubic resize (aspect rati
 |---|---|---|
 | `REID_WEIGHTS` | all | path to the checkpoint file. Required. |
 | `REID_DEVICE` | all | `cpu` (default) or `cuda`. `cuda` raises an error if `torch.cuda.is_available()` is False. |
-| `REID_REPO` | transreid, clipreid | path to a local clone of the official repository (added to `sys.path`). Required for these two. Nothing is cloned by the code. |
+| `REID_REPO` | transreid, clipreid, fastreid | path to a local clone of the official repository (added to `sys.path`). Required for these three. Nothing is cloned by the code. |
 | `REID_PREPROC` | all | informational only. Not used for the crop. |
 
 ## Settings in the code (check against the official repositories)
@@ -88,10 +88,55 @@ Checkpoint file names are taken from the README where it gives them; otherwise t
 - The README's test example uses `ViT-B-16_60.pth` (a name from the example command, not a linked file).
 - The README lists only `configs/person/cnn_base.yml` and `configs/person/vit_clipreid.yml`; no VeRi config.
 
+## fastreid (SBS R50-ibn trained on VeRi-776)
+
+- **Model**: FastReID (https://github.com/JDAI-CV/fast-reid) model zoo, VeRi baseline, `SBS(R50-ibn)`: ResNet-50 with IBN and non-local blocks, ImageNet pretrained, trained on VeRi-776. Zoo metrics: Rank-1 97.0 %, mAP 81.9 %, mINP 46.3 %. It is the only VeRi model in `MODEL_ZOO.md`.
+- **Config**: `configs/VeRi/sbs_R50-ibn.yml` (extends `configs/Base-SBS.yml`, which extends `configs/Base-bagtricks.yml`). `INPUT.SIZE_TRAIN` and `SIZE_TEST` = [256, 256]. `Base-SBS.yml` sets `WITH_NL: True`, `NECK_FEAT: after`, `POOL_LAYER: GeneralizedMeanPoolingP`, `CLS_LAYER: CircleSoftmax`. The code overrides only `MODEL.BACKBONE.PRETRAIN=False` (no ImageNet download), `MODEL.DEVICE` (from `REID_DEVICE`) and `MODEL.HEADS.NUM_CLASSES` (575, from `heads.classifier.weight` of the checkpoint).
+- **Checkpoint**: https://github.com/JDAI-CV/fast-reid/releases/download/v0.1.1/veri_sbs_R50-ibn.pth, saved as `models/veri_sbs_R50-ibn.pth`, 198261759 bytes, sha256 `57fb9c17d88911ea64390bf5427f43511435e7f88f6eed9dbc969d4b611e53cd` (also in `models/SHA256SUMS.txt`). Format: a dict with `model`, `optimizer`, `scheduler`, `iteration`; the encoder uses `model` (418 tensors).
+- **FastReID code, pinned commit `41c3d6ff4df7c5e0ba2ecfa2dbfa58575c2856c1`** (2021-03-23, last commit before the head refactor). Not master: the checkpoint was uploaded on 2021-02-03 and its head keys are `heads.classifier.weight` / `heads.bottleneck.0.*`; master (since 883fd4a, 2021-03-23) names them `heads.weight` / `heads.cls_layer`, so master cannot load it with `strict`. The earlier commit 1ed1a13 (which added the zoo link) has a VeRi yaml that does not match its own `defaults.py` (`SOLVER.MAX_ITER`), so 41c3d6f is the pin. `scripts/download_fastreid_veri.sh` does the clone and the checkout.
+- **Input**: 256x256 (H x W), BGR crop -> RGB, PIL bicubic resize with antialiasing (`Image.BICUBIC`, aspect ratio not kept), float32 0..255. This is FastReID's dataset test transform (`fastreid/data/transforms/build.py`: `T.Resize(SIZE_TEST, interpolation=3)` + `ToTensor`), the one the zoo metrics were measured with; `demo/predictor.py` uses `cv2.INTER_CUBIC` instead, which does not antialias. Cosine between the two variants (real model): 0.9992-0.9997 on smooth crops of 90-1080 px, 0.968 on a 1080x700 crop with strong pixel noise (worst case), so on our crops (a few hundred px) the choice changes the embedding very little. The model normalises itself with `MODEL.PIXEL_MEAN` / `PIXEL_STD` = ImageNet mean/std times 255 (`Baseline.preprocess_image`), so the encoder does not normalise (no `common.to_model_batch`: it divides by 255).
+- **Embedding**: 2048-d, eval-mode output of the head = BN-neck feature `bottleneck(pool(features))`. In this code version the eval output does not depend on `NECK_FEAT` (`before`/`after` only choose the feature used by the triplet loss in training). Not L2-normalised.
+- **Loading**: `torch.load(weights_only=True)` + `load_state_dict(strict=True)`; any missing or unexpected key raises. One key is ignored on purpose: `heads.bnneck.num_batches_tracked` (a scalar step counter of a BatchNorm that does not exist in the pinned code; the encoder lists it in `IGNORED_KEYS`). FastReID's `Checkpointer` is not used (it only logs mismatches and needs apex to import).
+- **Patches to the clone: none.** One runtime shim in `encoders/fastreid.py` (`_stub_apex`): `fastreid/utils/checkpoint.py` and `fastreid/layers/batch_norm.py` do `from apex import ...` at import time and raise if apex is missing; apex is only used for multi-GPU training, so the encoder puts a small stub module (`DistributedDataParallel`, `SyncBatchNorm` taken from `torch.nn`) in `sys.modules` before importing fastreid. A real apex install is used if present.
+- **Extra packages** (found by importing; added to `requirements-models.txt` and `requirements-models-cuda.txt`): `termcolor` (new) and `yacs` (already listed). `gdown` (only imported lazily for ImageNet pretrain downloads, which are off), `tabulate`, `faiss` and `apex` are not needed at inference.
+- **Caveat**: the checkpoint is trained on VeRi-776, so it is not zero-shot with respect to VeRi-776, only with respect to our tracking data.
+- Tests: `encoders/tests/test_encoders.py`, class `FastReidRealModelTests` (skipped when `external/fast-reid`, the checkpoint, yacs or termcolor is missing). It compares the encoder to 1e-5 with a reference built in the test itself: `get_cfg` + `build_model` + `load_state_dict(strict=False)` (checks that the only unexpected key is `heads.bnneck.num_batches_tracked`) and FastReID's own `build_transforms(cfg, is_train=False)`. A second test prints the cosine to the cv2 variant.
+
+### Download
+
+```bash
+bash scripts/download_fastreid_veri.sh      # clone + checkout of the pinned commit, checkpoint, sha256 check; skips what exists
+export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda
+PYTHONPATH=$PWD .venv-models/bin/python -m problem_extractor.full_eval  # venv310/bin/python on the CUDA server --config <yaml> \
+    --encoder encoders.fastreid:encode --model-name fastreid --work <dir outside the repository> --device cuda
+```
+
+`scripts/run_zero_shot.sh` takes `MODELS="fastreid"` (or add it to the list) and sets `REID_WEIGHTS` and `REID_REPO` itself.
+
+### Manual route (server without internet)
+
+On a machine with internet:
+
+```bash
+git clone https://github.com/JDAI-CV/fast-reid && git -C fast-reid checkout 41c3d6ff4df7c5e0ba2ecfa2dbfa58575c2856c1
+curl -L --fail -o veri_sbs_R50-ibn.pth https://github.com/JDAI-CV/fast-reid/releases/download/v0.1.1/veri_sbs_R50-ibn.pth
+sha256sum veri_sbs_R50-ibn.pth     # must be 57fb9c17d88911ea64390bf5427f43511435e7f88f6eed9dbc969d4b611e53cd
+```
+
+(or the repository zip of that commit: https://github.com/JDAI-CV/fast-reid/archive/41c3d6ff4df7c5e0ba2ecfa2dbfa58575c2856c1.zip, unzip it and rename the folder to `fast-reid`.) Copy to the server:
+
+```bash
+scp veri_sbs_R50-ibn.pth USER@SERVER:vehicle-reid-study/models/
+scp -r fast-reid USER@SERVER:vehicle-reid-study/external/        # without the .git folder is fine
+```
+
+On the server check `sha256sum models/veri_sbs_R50-ibn.pth` against `models/SHA256SUMS.txt`, install `termcolor` (`pip install -r requirements-models.txt`, or `requirements-models-cuda.txt` in the `venv310` environment; copy the wheel the same way if pip has no network), then run `bash scripts/download_fastreid_veri.sh`: it keeps both existing items, verifies the sha256 and prints the `export` lines (for a copy without `.git` it only reminds you of the pinned commit).
+
 ## Zero-shot or trained on VeRi-776
 
 - **osnet**: the README lists no VeRi-776 checkpoint. Any osnet checkpoint you choose is zero-shot on vehicles only if it was not trained on vehicle data. Which checkpoint to use is not decided.
 - **transreid**: the links above are the README's VeRi-776 trained models. They are trained on VeRi-776, so they are not zero-shot with respect to VeRi-776.
+- **fastreid**: trained on VeRi-776, not zero-shot with respect to VeRi-776 (see its section).
 - **clipreid**: the VeRi-776 links above are trained on VeRi-776, so they are not zero-shot with respect to VeRi-776. The `SIE-OLP` variant uses SIE, which conflicts with the SIE-off setting used here.
 
 ## Open questions

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -18,7 +19,7 @@ from unittest import mock
 import numpy as np
 import torch
 
-from encoders import clipreid, common, osnet, transreid
+from encoders import clipreid, common, fastreid, osnet, transreid
 
 ENV_KEYS = ("REID_WEIGHTS", "REID_DEVICE", "REID_REPO", "REID_PREPROC")
 
@@ -180,6 +181,147 @@ class OsnetFakeModelTests(unittest.TestCase):
                     osnet.encode([np.zeros((224, 224, 3), np.uint8)])
                 self.assertIn("torchreid", str(ctx.exception))
         common._CACHE.clear()
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FASTREID_REPO = ROOT / "external" / "fast-reid"
+FASTREID_WEIGHTS = ROOT / "models" / "veri_sbs_R50-ibn.pth"
+
+
+def _structured_crops(n: int, seed: int = 0):
+    """Vehicle-like BGR crops of different sizes: coloured body, dark windows, bright lights, a little noise."""
+    rng = np.random.default_rng(seed)
+    crops = []
+    for i in range(n):
+        h, w = int(rng.integers(90, 200)), int(rng.integers(100, 260))
+        img = np.empty((h, w, 3), np.uint8)
+        img[:] = rng.integers(40, 220, size=3)
+        img[: h // 3, w // 5: 4 * w // 5] = 25
+        img[2 * h // 3:, : w // 6] = 240
+        img[2 * h // 3:, 5 * w // 6:] = 240
+        img = np.clip(img.astype(np.int16) + rng.integers(-12, 12, size=img.shape), 0, 255).astype(np.uint8)
+        crops.append(img)
+    return crops
+
+
+_FASTREID_PACKAGES = all(importlib.util.find_spec(m) for m in ("yacs", "termcolor"))
+
+
+@unittest.skipUnless(FASTREID_REPO.is_dir() and FASTREID_WEIGHTS.is_file() and _FASTREID_PACKAGES,
+                     "external/fast-reid, models/veri_sbs_R50-ibn.pth or yacs or termcolor is missing")
+class FastReidRealModelTests(unittest.TestCase):
+    """Real SBS R50-ibn VeRi checkpoint on CPU (see scripts/download_fastreid_veri.sh)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.env = mock.patch.dict(os.environ, {"REID_WEIGHTS": str(FASTREID_WEIGHTS), "REID_REPO": str(FASTREID_REPO), "REID_DEVICE": "cpu"})
+        cls.env.start()
+        common._CACHE.clear()
+        cls.crops = _structured_crops(3)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.stop()
+        common._CACHE.clear()
+
+    def test_shape_dtype_finite_and_documented_dim(self):
+        out = fastreid.encode(self.crops)
+        self.assertEqual(out.shape, (3, 2048))
+        self.assertEqual(out.dtype, np.float32)
+        self.assertTrue(np.isfinite(out).all())
+        self.assertEqual(fastreid.EMBEDDING_DIM, 2048)
+        self.assertEqual(fastreid.encode([]).shape, (0, 2048))
+
+    def test_deterministic(self):
+        self.assertTrue(np.array_equal(fastreid.encode(self.crops), fastreid.encode(self.crops)))
+
+    def test_batch_invariance(self):
+        batch = fastreid.encode(self.crops)
+        singles = np.concatenate([fastreid.encode([c]) for c in self.crops])
+        self.assertLess(float(np.abs(batch - singles).max()), 1e-4)
+
+    def test_same_as_fastreid_dataset_test_path(self):
+        """Reference built without the encoder's loader: get_cfg + build_model + load_state_dict, and FastReID's
+        dataset test transform (build_transforms(cfg, is_train=False): PIL Resize bicubic + ToTensor), one image at a time."""
+        from PIL import Image
+
+        fastreid._stub_apex()
+        common.repo_path()
+        from fastreid.config import get_cfg
+        from fastreid.modeling.meta_arch import build_model
+
+        # fastreid/data/__init__ imports the datasets, torch._six and tabulate, none of which the transforms need:
+        # an empty package object with the right __path__ lets fastreid.data.transforms import on its own
+        data_pkg = types.ModuleType("fastreid.data")
+        data_pkg.__path__ = [str(FASTREID_REPO / "fastreid" / "data")]
+        sys.modules.setdefault("fastreid.data", data_pkg)  # not mock.patch.dict: it would also drop every module imported meanwhile
+        from fastreid.data.transforms import build_transforms
+
+        state = torch.load(FASTREID_WEIGHTS, map_location="cpu", weights_only=True)["model"]
+        cfg = get_cfg()
+        cfg.merge_from_file(str(FASTREID_REPO / fastreid.OFFICIAL_CONFIG))
+        cfg.MODEL.BACKBONE.PRETRAIN = False
+        cfg.MODEL.DEVICE = "cpu"
+        cfg.MODEL.HEADS.NUM_CLASSES = int(state["heads.classifier.weight"].shape[0])
+        self.assertEqual(list(cfg.INPUT.SIZE_TEST), [256, 256])
+        model = build_model(cfg)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        self.assertEqual((missing, unexpected), ([], ["heads.bnneck.num_batches_tracked"]))
+        model.eval()
+        transform = build_transforms(cfg, is_train=False)
+        mine = fastreid.encode(self.crops[:2])
+        for i, crop in enumerate(self.crops[:2]):
+            tensor = transform(Image.fromarray(np.ascontiguousarray(crop[:, :, ::-1])))[None]
+            with torch.no_grad():
+                ref = model({"images": tensor}).numpy()[0]
+            self.assertLess(float(np.abs(ref - mine[i]).max()), 1e-5, f"image {i}")
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "cv2 is missing")
+    def test_cv2_resize_variant_differs_on_large_crops(self):
+        """demo/predictor.py resizes with cv2.INTER_CUBIC (no antialiasing); report how far it is from the PIL path."""
+        import cv2
+
+        rng = np.random.default_rng(1)
+        big = cv2.resize(_structured_crops(1, seed=5)[0], (1080, 700), interpolation=cv2.INTER_NEAREST)
+        big = np.clip(big.astype(np.int16) + rng.integers(-30, 30, size=big.shape), 0, 255).astype(np.uint8)
+        pil = fastreid.encode([big])[0]
+        model, device = fastreid._get_model()
+        rgb = np.ascontiguousarray(big[:, :, ::-1])
+        arr = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_CUBIC).astype("float32").transpose(2, 0, 1)[None]
+        alt = common.forward_features(model, arr, device)[0]
+        cos = float(pil @ alt / (np.linalg.norm(pil) * np.linalg.norm(alt)))
+        print(f"cosine PIL-bicubic vs cv2-INTER_CUBIC on a 1080x700 crop: {cos:.4f}")
+        self.assertLess(cos, 1.0)
+
+    def test_identical_crop_has_cosine_one(self):
+        out = fastreid.encode([self.crops[0], self.crops[0]])
+        out = out / np.linalg.norm(out, axis=1, keepdims=True)
+        self.assertAlmostEqual(float(out[0] @ out[1]), 1.0, places=5)
+
+
+class FastReidStrictLoadTests(unittest.TestCase):
+    def test_missing_files_are_reported(self):
+        with _clean_env():
+            with self.assertRaises(RuntimeError) as ctx:
+                fastreid.encode([np.zeros((50, 50, 3), np.uint8)])
+            self.assertIn("REID_WEIGHTS", str(ctx.exception))
+
+    def test_needs_reid_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "w.pth"
+            torch.save({}, w)
+            with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(w)}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fastreid.encode([np.zeros((50, 50, 3), np.uint8)])
+                self.assertIn("REID_REPO", str(ctx.exception))
+
+    def test_preprocessing_is_rgb_float_0_255(self):
+        img = np.zeros((40, 30, 3), np.uint8)
+        img[:, :, 0] = 255  # blue in BGR
+        batch = fastreid.to_batch([img])
+        self.assertEqual(batch.shape, (1, 3, 256, 256))
+        self.assertEqual(batch.dtype, np.float32)
+        self.assertTrue(np.allclose(batch[0, 2], 255.0) and np.allclose(batch[0, :2], 0.0))
 
 
 if __name__ == "__main__":

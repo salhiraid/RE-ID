@@ -1,4 +1,4 @@
-# Environment for the three encoders (TransReID, CLIP-ReID, OSNet) and the zero-shot inference.
+# Environment for the encoders (TransReID, CLIP-ReID, OSNet, FastReID) and the zero-shot inference.
 # Separate from requirements.txt because torch and torchvision must match each other.
 # Install in its own venv:
 #   python3 -m venv .venv-models && . .venv-models/bin/activate
@@ -23,3 +23,4 @@ regex>=2024.0              # CLIP tokenizer, tested 2026.12.10
 scikit-image>=0.20         # official repos, tested 0.26.0
 tqdm>=4.60                 # official repos, tested 4.70.1
 gdown>=5.0                 # download the checkpoints from Google Drive, tested 6.5.2
+termcolor>=2.0             # fastreid encoder (fast-reid imports it in fastreid.utils.checkpoint), tested 3.4.0; yacs above is also needed by it

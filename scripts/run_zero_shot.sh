@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-shot inference + evaluation of the three encoders on a dataset in the kit format.
+# Zero-shot inference + evaluation of the encoders on a dataset in the kit format.
 # Usage:
 #   scripts/run_zero_shot.sh DATASET_DIR SPLIT_JSON TEMPLATES_DIR RESULTS_DIR
 #     DATASET_DIR   dataset root (videos/<id>/meta.json, see reid_eval_kit/DATASET_FORMAT.md)
@@ -9,7 +9,8 @@
 # Environment (defaults point at the files downloaded in models/ and external/):
 #   PY           python of the model environment (default .venv-models/bin/python)
 #   DEVICE       cpu or cuda (default cpu)
-#   MODELS       space-separated subset of: transreid clipreid osnet (default: all three)
+#   MODELS       space-separated subset of: transreid clipreid osnet fastreid (default: the first three;
+#                fastreid needs scripts/download_fastreid_veri.sh first and is trained on VeRi-776)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,11 +29,13 @@ declare -A WEIGHTS=(
   [transreid]="$ROOT/models/transreid_veri_vit.pth"
   [clipreid]="$ROOT/models/clipreid_veri_vit.pth"
   [osnet]=""            # torchreid model zoo downloads its own weights (not vehicle-trained)
+  [fastreid]="$ROOT/models/veri_sbs_R50-ibn.pth"
 )
 declare -A REPO=(
   [transreid]="$ROOT/external/TransReID"
   [clipreid]="$ROOT/external/CLIP-ReID"
   [osnet]=""
+  [fastreid]="$ROOT/external/fast-reid"
 )
 MODEL_NAME_TAG=""
 

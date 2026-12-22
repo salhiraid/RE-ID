@@ -1,4 +1,4 @@
-# Environment for the encoders (TransReID, CLIP-ReID, OSNet) on a CUDA machine, and the problem re-ID inference.
+# Environment for the encoders (TransReID, CLIP-ReID, OSNet, FastReID) on a CUDA machine, and the problem re-ID inference.
 # Adapted from requirements-models.txt (which is CPU torch 2.9.1). Versions match the machine that ran `pip freeze` for this env:
 #   torch 2.14.1 with CUDA 13.0 wheels, torchvision 0.29.1 (the pairing listed for torch 2.14.1 on the cu130 index).
 # Install in its own venv:
@@ -26,3 +26,4 @@ regex>=2024.0              # CLIP tokenizer
 scikit-image>=0.20         # official repos
 tqdm>=4.60                 # official repos
 gdown>=5.0                 # download checkpoints from Google Drive (optional)
+termcolor>=2.0             # fastreid encoder (fast-reid imports it in fastreid.utils.checkpoint), tested 3.4.0; yacs above is also needed by it
