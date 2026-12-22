@@ -29,17 +29,17 @@ CUDA_VISIBLE_DEVICES=2 python -m problem_extractor.full_eval --config /home/Raid
 
 ## What happens
 
-Steps: `problems` -> `tracks` -> `split` -> `templates` -> `eval` -> `events` -> `temporal`. A finished step is skipped and says so; nothing is
+Steps: `problems` -> `tracks` -> `split` -> `templates` -> `eval` -> `events` -> `temporal` -> `recovery`. A finished step is skipped and says so; nothing is
 deleted or overwritten. The second model reuses problems, tracks and split; its templates, kit results and events are new, and
 `results/comparison_v1` is rebuilt over all models. A crashed track build resumes on the same command.
 
 Options: `--preproc letterbox|unpad_stretch` (default letterbox), `--val-frac 0.2`, `--steps <subset>`, and the event gates
 `--gate-radius-px 100 --gate-road-m 3 --gate-road-speed-mps 40`, and for the temporal step `--max-lag 60 --t-step 1 --d-bins 1 2 5 10 20` (it reuses
 `--gate-road-m` / `--gate-road-speed-mps` as its distance gate). Rerunning with different gates or temporal options stops with a message (use a new
-`--work`, or `full-eval-events` / `full-eval-temporal`).
+`--work`, or `full-eval-events` / `full-eval-temporal`). `--temporal-problems-only [--temporal-queries involved|all]` runs the temporal step at the swap/switch frames only (output `<work>/temporal_problems/<model>__<preproc>/`, `--t-step` ignored; details in `full-eval-temporal`). The `recovery` step (post-event re-link: do the 10 frames after a swap/switch match the history before T, how many tracker errors are corrected or harmed) writes `<work>/recovery/<model>__<preproc>/`; options `--recovery-post-frames/-history-window/-parts/-per-part/-queries/-no-sheets/-max-sheets`; details in `full-eval-recovery`.
 
 Last line of the run: `[events] done: ... scope=minus_own queries=.. scored=.. top1_mean_none=.. pair_auc=..`.
-The last step prints `[temporal] done: cross_track auc_lag1=.. top1_lag1=.. auc_lag60=.. top1_lag60=.. (gated top-1, diagnostic: ...)` (ungated is the headline).
+The `recovery` step prints `[recovery] done: tracker_acc=.. reid_top1=.. corrected=.. harmed=.. net=.. n_scored=..`. The temporal step prints `[temporal] done: cross_track auc_lag1=.. top1_lag1=.. auc_lag60=.. top1_lag60=.. (gated top-1, diagnostic: ...)` (ungated is the headline).
 Then read the results with `full-eval-results`.
 
 ## Failures

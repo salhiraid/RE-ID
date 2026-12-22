@@ -1,6 +1,6 @@
 ---
 name: full-eval-results
-description: Find and read the results of the full-dataset evaluation (kit reports per video, model comparison, event report, temporal (lag) report, CSVs, per-problem sheets) and interpret the numbers. Use when asked where the results are, how to read the report, what the metrics mean, or to look at the sheets or per-video reports.
+description: Find and read the results of the full-dataset evaluation (kit reports per video, model comparison, event report, temporal (lag) report, recovery report, CSVs, per-problem sheets) and interpret the numbers. Use when asked where the results are, how to read the report, what the metrics mean, or to look at the sheets or per-video reports.
 ---
 
 # Full evaluation: where the results are and how to read them
@@ -15,11 +15,14 @@ description: Find and read the results of the full-dataset evaluation (kit repor
 <work>/results/comparison_v1/report.md                  models side by side
 <work>/events/<m>/report.md                             swap/switch events: headline + tables
 <work>/events/<m>/event_results.csv                     one row per query
+<work>/temporal_problems/<m>/sheets/<video>/<problem>.jpg, index.md   query x gallery sheet per problem (see full-eval-temporal)
 <work>/events/<m>/per_video.csv                         per video, with TOTAL rows per split set
 <work>/events/<m>/metrics.json, config.yaml             numbers and the exact settings
 <work>/events/<m>/sheets/<video>/index.md + <problem>.jpg
 <work>/temporal/<m>/report.md                           lag table (lags 1..60), d-bin table, totals per set
 <work>/temporal/<m>/per_lag.csv, per_dbin.csv, per_cell.csv, per_video.csv, metrics.json, plots/   see full-eval-temporal
+<work>/temporal_problems/<m>/report.md, per_problem_lag.csv   problems-only mode: lag table per type (swap, switch), one row per query
+<work>/recovery/<m>/report.md, per_query.csv, per_problem.csv, sheets/<video>/<problem>.jpg   post-event re-link: corrected / harmed vs the tracker (see full-eval-recovery)
 <out_dir>/track_set/videos/<video>/meta.json            every crop: label, keypoints, position, events
 <out_dir>/problems/<video>/problems.json                the problem list
 ```

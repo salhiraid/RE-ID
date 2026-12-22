@@ -24,6 +24,8 @@ def ctx(tmp: Path, val_frac=0.2, **kw) -> fe.Ctx:
 
 
 GATES = {"gate_radius_px": 100.0, "gate_road_m": 3.0, "gate_road_speed_mps": 40.0}
+RECOVERY = {"post_frames": 10, "history_window": 60, "parts": 3, "per_part": 2, "queries": "involved", "gate_m": 3.0, "gate_speed_mps": 40.0,
+            "sheets": True, "max_sheets": None}
 TEMPORAL = {"max_lag": 60, "t_step": 1, "gate_m": 3.0, "gate_speed_mps": 40.0, "d_bin_edges": [1.0, 2.0, 5.0, 10.0, 20.0]}
 
 
@@ -88,6 +90,8 @@ class SkipTest(unittest.TestCase):
         touch(c.events / "config.yaml", yaml.safe_dump(GATES))
         touch(c.temporal / "report.md", "x")
         touch(c.temporal / "config.yaml", yaml.safe_dump(TEMPORAL))
+        touch(c.recovery / "report.md", "x")
+        touch(c.recovery / "config.yaml", yaml.safe_dump(RECOVERY))
         before = sorted(p for p in self.tmp.rglob("*") if p.is_file())
         names = ("run_problems", "run_tracks", "export_templates", "run_all")
         with contextlib.ExitStack() as st:
@@ -95,6 +99,7 @@ class SkipTest(unittest.TestCase):
             mocks.append(st.enter_context(mock.patch.object(fe.make_split, "main")))
             mocks.append(st.enter_context(mock.patch.object(fe.event_eval, "run")))
             mocks.append(st.enter_context(mock.patch.object(fe.temporal_eval, "run")))
+            mocks.append(st.enter_context(mock.patch.object(fe.recovery_eval, "run")))
             mocks.append(st.enter_context(mock.patch.object(fe, "build_model_comparison")))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -108,6 +113,8 @@ class SkipTest(unittest.TestCase):
         self.assertIn("comparison report:", out.getvalue())
         self.assertIn("event sheets:", out.getvalue())
         self.assertIn("temporal report:", out.getvalue())
+        self.assertIn(f"recovery report:    {c.recovery / 'report.md'}", out.getvalue())
+        self.assertIn(f"recovery sheets:    {c.recovery / 'sheets'}/<video>/index.md", out.getvalue())
 
     def test_steps_run_in_order_and_only_the_selected_ones(self):
         calls = []
@@ -156,16 +163,19 @@ class SkipTest(unittest.TestCase):
         touch(a.events / "config.yaml", yaml.safe_dump(GATES))
         touch(a.temporal / "report.md", "x")
         touch(a.temporal / "config.yaml", yaml.safe_dump(TEMPORAL))
+        touch(a.recovery / "report.md", "x")
+        touch(a.recovery / "config.yaml", yaml.safe_dump(RECOVERY))
         touch(a.track_set / "summary.json")
         with mock.patch.object(fe, "export_templates", lambda *a: touch(b.templates / "other__letterbox" / "manifest.json")) as exp, mock.patch.object(fe, "load_callable"), \
                 mock.patch.object(fe, "run_all", return_value={"results": {"other__letterbox": 1}}) as ra, \
                 mock.patch.object(fe, "build_model_comparison", return_value="cmp.md") as cmp_, \
                 mock.patch.object(fe.temporal_eval, "run", return_value={}) as tp, mock.patch.object(fe.temporal_eval, "headline", return_value="h"), \
+                mock.patch.object(fe.recovery_eval, "run", return_value={}) as rc, mock.patch.object(fe.recovery_eval, "headline", return_value="h"), \
                 mock.patch.object(fe.event_eval, "run", return_value={"n_problems": 0, "overall": {
                     "n_queries": 0, "n_scored": 0, "settings": {"none": {"top1_mean": None, "auc": None},
                                                     "motion_road": {"top1_mean": None}}}}) as ev:
-            self.assertEqual([fe.step_split(b)[0], fe.step_templates(b)[0], fe.step_eval(b)[0], fe.step_events(b)[0], fe.step_temporal(b)[0]],
-                             [True, False, False, False, False])          # split is shared; the rest is per model
+            self.assertEqual([fe.step_split(b)[0], fe.step_templates(b)[0], fe.step_eval(b)[0], fe.step_events(b)[0], fe.step_temporal(b)[0],
+                              fe.step_recovery(b)[0]], [True, False, False, False, False, False])          # split is shared; the rest is per model
             self.assertTrue(fe.step_eval(a)[0])                     # the first model stays skipped
         self.assertEqual(ra.call_args.kwargs["models"], ["other"])
         self.assertEqual(ra.call_args.args[1], b.templates / "other__letterbox")
@@ -175,6 +185,9 @@ class SkipTest(unittest.TestCase):
         self.assertEqual(tp.call_args.args[2], b.temporal)
         self.assertNotEqual(a.temporal, b.temporal)
         self.assertTrue(fe.step_temporal(a)[0])
+        self.assertEqual(rc.call_args.args[2], b.recovery)
+        self.assertNotEqual(a.recovery, b.recovery)
+        self.assertTrue(fe.step_recovery(a)[0])
 
     def test_events_get_the_gate_options_and_print_the_minus_own_headline(self):
         self.c.gate_radius_px, self.c.gate_road_m, self.c.gate_road_speed_mps = 50.0, 5.0, 20.0
@@ -227,10 +240,127 @@ class SkipTest(unittest.TestCase):
                 fe.step_temporal(self.c)
         tp.assert_not_called()
 
+    def test_temporal_problems_only_has_its_own_folder_marker_and_option_check(self):
+        c = self.c
+        c.temporal_problems_only = True
+        self.assertEqual(c.temporal, c.work / "temporal_problems" / c.label)
+        c.cfg["videos_dir"], c.cfg["annotation_dir"] = str(self.tmp / "vids"), str(self.tmp / "ann")
+        self.assertNotEqual(c.temporal, c.work / "temporal" / c.label)
+        touch(c.templates / c.label / "manifest.json")
+        touch(c.work / "temporal" / c.label / "report.md", "the all-frames report: not the marker of this mode")
+        res = {"by_type": {}}
+        with mock.patch.object(fe.temporal_eval, "run", return_value=res) as tp, \
+                mock.patch.object(fe.temporal_eval, "headline", return_value="swap cross_track auc_lag1=0.9; switch cross_track auc_lag1=0.8"):
+            skipped, msg = fe.step_temporal(c)
+        self.assertFalse(skipped)
+        self.assertEqual(tp.call_args.args[2], c.temporal)
+        self.assertEqual(tp.call_args.kwargs["problems_only"], True)
+        self.assertEqual(tp.call_args.kwargs["queries"], "involved")
+        self.assertEqual((tp.call_args.kwargs["videos_dir"], tp.call_args.kwargs["annotation_dir"]),
+                         ((self.tmp / "vids").resolve(), (self.tmp / "ann").resolve()))        # the sheets get the context panel sources
+        self.assertIn("swap cross_track auc_lag1=0.9; switch cross_track", msg)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(fe, "check_out_dir"), mock.patch.object(fe, "STEPS", ()):
+            fe.run(c, [])
+        self.assertIn(f"lag sheets:         {c.temporal / 'sheets'}/<video>/index.md", out.getvalue())
+        # an existing report is skipped when the options match (t_step is not compared), refused when queries or other options differ
+        opts = {**TEMPORAL, "problems_only": True, "queries": "involved", "sheets": True, "sheet_queries": 6, "max_sheets": None}
+        del opts["t_step"]
+        touch(c.temporal / "report.md", "x")
+        touch(c.temporal / "config.yaml", yaml.safe_dump({**opts, "t_step": None}))
+        with mock.patch.object(fe.temporal_eval, "run") as tp:
+            c.t_step = 5
+            self.assertTrue(fe.step_temporal(c)[0])
+            c.temporal_queries = "all"
+            with self.assertRaisesRegex(SystemExit, r"queries': \('involved', 'all'\).*new --work.*temporal_eval standalone"):
+                fe.step_temporal(c)
+            c.temporal_queries, c.temporal_max_sheets = "involved", 5                              # sheet options are part of the check
+            with self.assertRaisesRegex(SystemExit, r"max_sheets': \(None, 5\)"):
+                fe.step_temporal(c)
+            c.temporal_max_sheets, c.max_lag = None, 30
+            with self.assertRaisesRegex(SystemExit, r"max_lag': \(60, 30\)"):
+                fe.step_temporal(c)
+        tp.assert_not_called()
+
+    def test_temporal_problems_flags_on_the_command_line(self):
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                fe.main(["--config", "c.yaml", "--encoder", "m:f", "--model-name", "m", "--work", str(self.tmp / "w"),
+                         "--temporal-queries", "all"])
+        self.assertIn("need --temporal-problems-only", err.getvalue())
+        seen = {}
+        with mock.patch.object(fe, "load_config", return_value={"out_dir": str(self.tmp / "o")}), \
+                mock.patch.object(fe, "run", lambda c, steps: seen.update(po=c.temporal_problems_only, q=c.temporal_queries)):
+            fe.main(["--config", "c.yaml", "--encoder", "m:f", "--model-name", "m", "--work", str(self.tmp / "w"),
+                     "--temporal-problems-only", "--temporal-queries", "all"])
+        self.assertEqual(seen, {"po": True, "q": "all"})
+
     def test_later_steps_name_the_missing_earlier_step(self):
-        for step, msg in (("templates", "'split'"), ("eval", "'split'"), ("events", "'templates'"), ("temporal", "'templates'")):
+        for step, msg in (("templates", "'split'"), ("eval", "'split'"), ("events", "'templates'"), ("temporal", "'templates'"), ("recovery", "'templates'")):
             with self.assertRaisesRegex(SystemExit, msg):
                 getattr(fe, f"step_{step}")(self.c)
+
+
+class RecoveryStepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="probex_fe_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.c = ctx(self.tmp)
+        touch(self.c.templates / self.c.label / "manifest.json")
+
+    def test_options_gate_dirs_and_headline(self):
+        c = self.c
+        c.cfg.update(videos_dir=str(self.tmp / "v"), annotation_dir=str(self.tmp / "a"))
+        c.recovery_post_frames, c.recovery_history_window, c.recovery_parts, c.recovery_per_part = 5, 30, 2, 3
+        c.recovery_queries, c.recovery_sheets, c.recovery_max_sheets, c.gate_road_m, c.gate_road_speed_mps = "all", False, 4, 5.0, 20.0
+        self.assertEqual(c.recovery, c.work / "recovery" / c.label)
+        with mock.patch.object(fe.recovery_eval, "run", return_value={}) as rc, \
+                mock.patch.object(fe.recovery_eval, "headline", return_value="tracker_acc=0.1 reid_top1=0.7 corrected=5 harmed=1 net=+4 n_scored=9"):
+            skipped, msg = fe.step_recovery(c)
+        self.assertEqual(rc.call_args.args[2], c.recovery)
+        k = rc.call_args.kwargs
+        self.assertEqual((k["post_frames"], k["history_window"], k["parts"], k["per_part"], k["queries"]), (5, 30, 2, 3, "all"))
+        self.assertEqual((k["gate_m"], k["gate_speed"], k["sheets"], k["max_sheets"]), (5.0, 20.0, False, 4))
+        self.assertEqual((k["videos_dir"], k["annotation_dir"]), (self.tmp.joinpath("v").resolve(), self.tmp.joinpath("a").resolve()))
+        self.assertFalse(skipped)
+        self.assertEqual(msg, f"tracker_acc=0.1 reid_top1=0.7 corrected=5 harmed=1 net=+4 n_scored=9 -> {c.recovery}")
+
+    def test_folder_with_other_options_stops(self):
+        c = self.c
+        touch(c.recovery / "report.md", "old")
+        touch(c.recovery / "config.yaml", yaml.safe_dump({**RECOVERY, "parts": 5}))
+        with mock.patch.object(fe.recovery_eval, "run") as rc:
+            with self.assertRaisesRegex(SystemExit, r"parts': \(5, 3\).*new --work.*recovery_eval standalone"):
+                fe.step_recovery(c)
+            touch(c.recovery / "config.yaml", yaml.safe_dump(RECOVERY))
+            self.assertTrue(fe.step_recovery(c)[0])
+            c.recovery_queries = "all"
+            with self.assertRaisesRegex(SystemExit, r"queries': \('involved', 'all'\)"):
+                fe.step_recovery(c)
+            c.recovery_queries, c.gate_road_m = "involved", 4.0                                    # the gate is part of the check
+            with self.assertRaisesRegex(SystemExit, r"gate_m': \(3.0, 4.0\)"):
+                fe.step_recovery(c)
+        rc.assert_not_called()
+        self.assertEqual((c.recovery / "report.md").read_text(), "old")
+
+    def test_command_line_options(self):
+        tmp = self.tmp
+        (tmp / "cfg.yaml").write_text(yaml.safe_dump({"eval_all": "/x", "out_dir": str(tmp / "out"), "tracking_dir": "/y"}))
+        base = ["--config", str(tmp / "cfg.yaml"), "--encoder", "a.py:f", "--model-name", "m", "--work", str(tmp / "w")]
+        seen = {}
+        with mock.patch.object(fe, "run", lambda c, steps: seen.update(c=c, steps=steps)):
+            fe.main(base)
+            d = seen["c"]
+            self.assertEqual((d.recovery_post_frames, d.recovery_history_window, d.recovery_parts, d.recovery_per_part, d.recovery_queries,
+                              d.recovery_sheets, d.recovery_max_sheets), (10, 60, 3, 2, "involved", True, None))
+            fe.main(base + ["--recovery-post-frames", "5", "--recovery-history-window", "30", "--recovery-parts", "2", "--recovery-per-part", "1",
+                            "--recovery-queries", "all", "--recovery-no-sheets", "--recovery-max-sheets", "7", "--steps", "recovery"])
+            d = seen["c"]
+            self.assertEqual((d.recovery_post_frames, d.recovery_history_window, d.recovery_parts, d.recovery_per_part, d.recovery_queries,
+                              d.recovery_sheets, d.recovery_max_sheets), (5, 30, 2, 1, "all", False, 7))
+            self.assertEqual(seen["steps"], ["recovery"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            fe.main(base + ["--recovery-parts", "0"])
 
 
 class RefusalTest(unittest.TestCase):
