@@ -68,6 +68,9 @@ is no e256 for it; compare 128 vs 256 on the other families). `student.embed_dim
 `--force-resume`), another id or `--set output.overwrite=true`. Weights, lr and
 schedule in `configs/distill/base.yaml` are untuned: watch the first epochs (`log.jsonl`, `--set output.tensorboard=true`) before launching all variants.
 
+No internet on the server: the ImageNet weights of the student cannot be downloaded (the run stops with a message). Use `--set student.pretrained=false` (random init) or copy the
+weights file over and pass `--set student.pretrained_path=/path/osnet_x0_5_imagenet.pth` (OSNet files: the URLs in the error message / `torchreid.models.osnet.pretrained_urls`).
+
 ## 4. Evaluate and compare
 
 ```bash

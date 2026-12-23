@@ -19,7 +19,9 @@ student_config keys (all serialisable, stored in checkpoints):
     backbone        torchreid name (osnet_x0_25, osnet_x0_5, ...), timm name (resnet18, mobilenetv3_large_100, efficientnet_b0, ...)
                     or torchvision name (resnet18, mobilenet_v3_large, efficientnet_b0, ...) see `source`
     source          "auto" (osnet* -> torchreid, else timm) | "torchreid" | "timm" | "torchvision"
-    pretrained      ImageNet weights (downloads). Never needed to load a checkpoint: load_student forces False
+    pretrained      ImageNet weights (downloads: needs internet). Never needed to load a checkpoint: load_student forces False
+    pretrained_path local file with the backbone weights (a state dict, e.g. osnet_x0_5_imagenet.pth); use it on a machine without internet,
+                    it replaces `pretrained` (tensors are matched by name and shape; fewer than half matching is an error)
     student_input   [H, W] fed to the backbone, default [256, 128]
     embed_dim       null = the backbone width C; else the size of the deployed feature, 1..256 (more needs allow_large_embed)
     allow_large_embed  true lifts the 256 cap on embed_dim (default false)
@@ -38,7 +40,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-DEFAULTS = {"backbone": "osnet_x0_25", "source": "auto", "pretrained": False, "student_input": [256, 128],
+DEFAULTS = {"backbone": "osnet_x0_25", "source": "auto", "pretrained": False, "pretrained_path": None, "student_input": [256, 128],
             "embed_dim": None, "allow_large_embed": False, "num_classes": 575, "teacher_dim": 2048, "cls_scale": 0}
 MAX_EMBED_DIM = 256
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -56,27 +58,78 @@ def check_embed_dim(embed_dim, allow_large: bool = False) -> None:
                          "use embed_dim 128 or 256, or set student.allow_large_embed: true to override on purpose")
 
 
-def _make_backbone(name: str, source: str, pretrained: bool) -> nn.Module:
-    """-> module mapping (N, 3, H, W) to a feature map (N, C, h, w)."""
-    if source == "auto":
-        source = "torchreid" if name.startswith("osnet") else "timm"
+def _load_local_weights(net: nn.Module, path) -> None:
+    """Load a local state dict into net: keys matched by name (a leading "module." is dropped) and shape; < 50% matching is an error."""
+    from pathlib import Path
+
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"student.pretrained_path {str(path)!r} does not exist")
+    obj = torch.load(path, map_location="cpu", weights_only=True)
+    for key in ("state_dict", "model"):
+        if isinstance(obj, dict) and isinstance(obj.get(key), dict):
+            obj = obj[key]
+            break
+    own = net.state_dict()
+    ok = {}
+    for k, v in obj.items():
+        k = k[7:] if k.startswith("module.") else k
+        if k in own and own[k].shape == v.shape:
+            ok[k] = v
+    if len(ok) < 0.5 * len(own):
+        raise ValueError(f"{path}: only {len(ok)} of the {len(own)} tensors of this backbone match by name and shape: wrong file for this backbone?")
+    net.load_state_dict(ok, strict=False)
+    logging.getLogger(__name__).info("loaded %d / %d backbone tensors from %s", len(ok), len(own), path)
+
+
+def _build_backbone(name: str, source: str, online: bool, pretrained_path) -> nn.Module:
     if source == "torchreid":
         import torchreid
 
-        net = torchreid.models.build_model(name=name, num_classes=1, loss="softmax", pretrained=pretrained)
+        net = torchreid.models.build_model(name=name, num_classes=1, loss="softmax", pretrained=online)
+        if pretrained_path is not None:
+            _load_local_weights(net, pretrained_path)
         net.fc = net.classifier = nn.Identity()  # unused by featuremaps: keep them out of params and state_dict
         return _Call(net, net.featuremaps)
     if source == "timm":
         import timm
 
-        net = timm.create_model(name, pretrained=pretrained, num_classes=0, global_pool="")
+        net = timm.create_model(name, pretrained=online, num_classes=0, global_pool="")
+        if pretrained_path is not None:
+            _load_local_weights(net, pretrained_path)
         return _Call(net, net.forward_features)
     if source == "torchvision":
         import torchvision
 
-        net = getattr(torchvision.models, name)(weights="DEFAULT" if pretrained else None)
+        net = getattr(torchvision.models, name)(weights="DEFAULT" if online else None)
+        if pretrained_path is not None:
+            _load_local_weights(net, pretrained_path)
         return net.features if hasattr(net, "features") else nn.Sequential(*list(net.children())[:-2])  # resnets: drop avgpool, fc
     raise ValueError(f"source must be auto | torchreid | timm | torchvision, got {source!r}")
+
+
+def _make_backbone(name: str, source: str, pretrained: bool, pretrained_path=None) -> nn.Module:
+    """-> module mapping (N, 3, H, W) to a feature map (N, C, h, w)."""
+    if source == "auto":
+        source = "torchreid" if name.startswith("osnet") else "timm"
+    online = bool(pretrained) and pretrained_path is None  # the only case that downloads
+    try:
+        return _build_backbone(name, source, online, pretrained_path)
+    except Exception as exc:
+        if online:
+            try:
+                _build_backbone(name, source, False, None)  # does the backbone build without the download? then the download is the problem
+            except Exception:
+                raise exc from None
+            url = ""
+            if source == "torchreid":
+                from torchreid.reid.models import osnet
+
+                url = f" (torchreid: {getattr(osnet, 'pretrained_urls', {}).get(name, 'see the torchreid model zoo')}, file name {name}_imagenet.pth)"
+            raise RuntimeError(
+                f"could not get the ImageNet weights of {name!r}: {type(exc).__name__}: {exc}\n"
+                "This machine probably has no internet. Either train from random initialisation with  --set student.pretrained=false  or download the "
+                f"weights on a machine with internet and pass the file with  --set student.pretrained_path=/path/to/weights.pth{url}") from exc
+        raise
 
 
 class _Call(nn.Module):
@@ -100,7 +153,7 @@ class Student(nn.Module):
         cfg["student_input"] = [int(v) for v in cfg["student_input"]]
         check_embed_dim(cfg["embed_dim"], cfg["allow_large_embed"])
         self.student_config = cfg
-        self.backbone = _make_backbone(cfg["backbone"], cfg["source"], cfg["pretrained"])
+        self.backbone = _make_backbone(cfg["backbone"], cfg["source"], cfg["pretrained"], cfg["pretrained_path"])
         was_training = self.backbone.training
         with torch.no_grad():  # probe the channel count (timm mobilenetv3 pre-head width != num_features, etc.)
             channels = self.backbone.eval()(torch.zeros(1, 3, 64, 64)).shape[1]
@@ -168,11 +221,11 @@ def save_student(path, model: Student, epoch: int = 0, metrics: dict | None = No
 
 
 def load_student(path, device: str = "cpu") -> tuple[Student, dict]:
-    """-> (student in eval mode on device, the checkpoint dict). Never downloads pretrained weights."""
+    """-> (student in eval mode on device, the checkpoint dict). Never downloads or reads pretrained weights."""
     ckpt = torch.load(path, map_location=device, weights_only=True)
     missing = {"student_config", "state_dict", "epoch", "metrics"} - set(ckpt)
     if missing:
         raise ValueError(f"{path}: not a student checkpoint, missing {sorted(missing)}")
-    model = build_student({**ckpt["student_config"], "pretrained": False})
+    model = build_student({**ckpt["student_config"], "pretrained": False, "pretrained_path": None})
     model.load_state_dict(ckpt["state_dict"], strict=True)
     return model.to(device).eval(), ckpt

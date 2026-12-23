@@ -80,7 +80,8 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `teacher.weights`, `teacher.repo` | env `REID_WEIGHTS`, `REID_REPO` | teacher checkpoint and fast-reid clone |
 | `teacher.sanity_images`, `teacher.sanity_min_acc` | 256, 0.5 | label-map guard: teacher top-1 on that many train images must reach the minimum, else abort (0 = skip) |
 | `student.backbone`, `student.source` | osnet_x0_25, auto | torchreid `osnet_*`, timm name or torchvision name; `auto` = osnet -> torchreid else timm |
-| `student.pretrained` | true | ImageNet weights (downloads) |
+| `student.pretrained` | true | ImageNet weights (downloads: needs internet; without it the run stops with a message naming the two options below) |
+| `student.pretrained_path` | null | local weights file for the backbone (a state dict, `osnet_x0_5_imagenet.pth`, ...), replaces `pretrained`; tensors matched by name and shape, < 50% matching is an error |
 | `student.student_input` | [256, 128] | [H, W] the backbone sees |
 | `student.embed_dim` | null | size of the deployed feature, 1..256; null = backbone width |
 | `student.allow_large_embed` | false | lifts the 256 cap |
@@ -211,6 +212,11 @@ REID_WEIGHTS=$PWD/experiments/osnet_x0_5_e128/best.pth REID_DEVICE=cuda \
   --work <work> --device cuda --batch 64
 ```
 `python -m distill.export experiments/<id>/best.pth [--onnx out.onnx]` prints config, size and feature dimension and optionally writes an ONNX graph of `Student.encode`.
+
+**Server without internet.** The ImageNet weights of the students are downloaded (OSNet: Google Drive via torchreid; timm / torchvision: their hubs). Without internet the run
+stops with "could not get the ImageNet weights ... no internet". Two ways out: `--set student.pretrained=false` (random initialisation; fine for a first test, expect a worse
+student), or download the file on a machine with internet and copy it over: for OSNet the file `osnet_x0_5_imagenet.pth` (URLs in `torchreid/reid/models/osnet.py`, `pretrained_urls`,
+and in the error message), then `--set student.pretrained_path=/path/osnet_x0_5_imagenet.pth` (the same works for timm / torchvision state dicts). The path can also go into the config.
 
 ## 9. Smoke test of the real CLI with the real teacher (CPU, no VeRi)
 

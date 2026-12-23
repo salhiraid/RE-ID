@@ -59,7 +59,7 @@ BASE_CONFIG = ROOT / "configs" / "distill" / "base.yaml"
 # ---- config -------------------------------------------------------------------------------------------------------
 
 # type of keys whose default is null (types of the others come from base.yaml)
-NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "teacher.weights": str, "teacher.repo": str,
+NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "student.pretrained_path": str, "teacher.weights": str, "teacher.repo": str,
               "train.batches_per_epoch": int, "student.embed_dim": int, "data.aug.color_jitter": dict, "output.log_md": str}
 NUMBER = {"train.warmup_epochs", "student.cls_scale"}  # default is an int but fractions are fine
 OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / build_transform
@@ -290,7 +290,7 @@ def _summary(cfg: dict, device, params: dict, n_train: int, bpe: int) -> None:
     t, s, d = cfg["train"], cfg["student"], cfg["data"]
     w = {k: v for k, v in cfg["loss"]["weights"].items() if v}
     log(f"[config] id={cfg['id']} device={device} seed={cfg['seed']} data={d['root']} ({n_train} train images)")
-    log(f"[config] teacher={cfg['teacher']['weights'] or '(injected)'} student={s['backbone']} pretrained={s['pretrained']} "
+    log(f"[config] teacher={cfg['teacher']['weights'] or '(injected)'} student={s['backbone']} pretrained={s['pretrained_path'] or s['pretrained']} "
         f"input={s['student_input']} embed_dim={s['embed_dim'] or 'backbone width'} cls_scale={s['cls_scale']}")
     log(f"[config] params total={params['total']:,} deploy={params['deploy']:,}")
     log(f"[config] loss weights={w} batch={t['p']}x{t['k']} epochs={t['epochs']} batches/epoch={bpe} {t['optimizer']} lr={t['lr']} "
@@ -397,7 +397,10 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         shutil.rmtree(out / "tb", ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
 
-    student = build_student({**cfg["student"], "num_classes": train_ds.num_classes, "teacher_dim": teacher.feat_dim}).to(device).train()
+    try:
+        student = build_student({**cfg["student"], "num_classes": train_ds.num_classes, "teacher_dim": teacher.feat_dim}).to(device).train()
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:  # e.g. no internet for the ImageNet weights: the message says what to set
+        die(str(exc))
     params = count_params(student)
     sampler = PKBatchSampler(train_ds.labels, t["p"], t["k"], cfg["seed"], t["batches_per_epoch"])
     bpe = len(sampler)

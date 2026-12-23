@@ -31,7 +31,8 @@ teacher:
 student:                    # see distill/models.py; num_classes and teacher_dim come from the dataset and the teacher
   backbone: osnet_x0_25     # torchreid osnet_*, or a timm name (resnet18, mobilenetv3_large_100, efficientnet_b0)
   source: auto              # auto | torchreid | timm | torchvision
-  pretrained: true          # ImageNet weights (downloads); the tests switch it off
+  pretrained: true          # ImageNet weights (downloads, needs internet); the tests switch it off
+  pretrained_path: null     # local weights file for the backbone (no internet: download elsewhere, copy, set this); replaces `pretrained`
   student_input: [256, 128] # [H, W] the backbone sees (bicubic antialias resize of the 256x256 teacher view)
   embed_dim: null           # size of the deployed feature, 1..256: GAP -> Linear(C, embed_dim) -> BN neck. null = the backbone width C
   allow_large_embed: false  # true lifts the 256 cap on embed_dim
