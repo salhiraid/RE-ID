@@ -127,7 +127,7 @@ Run it first. It lists the three folders, parses every file name, compares the c
 Every query image needs a gallery image of the same id from another camera (the protocol drops same-id-same-camera entries): 0 queries without a valid match is expected,
 otherwise the run ends with an ERROR and lists them. The first / last 5 `pid -> label` pairs must show FastReID's **string** order (`1 -> 0, 10 -> 1, 100 -> 2, ...`).
 Exit code 1 on ERRORS (missing folder, no image, file names that do not match `<pid>_c<cam>...jpg`, unreadable or corrupt images, a query without a valid match);
-count differences, overlapping ids and duplicate file names are WARNINGS only. `--out` also writes `samples_train.jpg` (4 ids x 4 augmented images, one id per row: the
+count differences, overlapping ids and duplicate file names are WARNINGS only (the 1678 query images that are also in `image_test` are expected: VeRi-776's query set is a subset of the test set, the evaluation drops the query itself). `--out` also writes `samples_train.jpg` (4 ids x 4 augmented images, one id per row: the
 captions `pid / label / cam` must agree within a row), `samples_eval.jpg` (a query followed by 3 valid gallery matches: same vehicle, other camera), `report.md` and
 `check_data.json`. `--exclude-pids 389` shows the label count after dropping a pid.
 

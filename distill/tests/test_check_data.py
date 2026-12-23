@@ -107,6 +107,18 @@ class CheckDataTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("file names occur in more than one split", text)
 
+    def test_query_images_inside_the_test_set_are_expected_not_a_warning(self):
+        for f in (self.root / "image_train").glob("*.jpg"):  # the fake tree reuses names across splits: keep only query / test overlap
+            if (self.root / "image_query" / f.name).exists() or (self.root / "image_test" / f.name).exists():
+                f.unlink()
+        for f in (self.root / "image_query").glob("*.jpg"):  # VeRi-776: the query set is a subset of the test set
+            if not (self.root / "image_test" / f.name).exists():
+                shutil.copy(f, self.root / "image_test" / f.name)
+        code, text = run(self.root)
+        self.assertEqual(code, 0)
+        self.assertIn("query images are also in image_test", text)
+        self.assertNotIn("file names occur in more than one split", text)
+
     def test_junk_and_scan(self):
         sc = check_data.scan(self.root / "image_train")
         self.assertEqual((sc["files"], len(sc["items"]), sc["junk"], sc["bad"]), (37, 36, 1, []))

@@ -190,8 +190,18 @@ def check(data_root, n_decode: int = 200, seed: int = 0, exclude_pids=(), out=No
             if both:
                 warnings.append(f"image_{s} ids also in image_train: {len(both)} (first 10: {both[:10]}); VeRi-776 train and query / test ids are disjoint")
                 say(f"WARNING {warnings[-1]}")
-        names = Counter(n for s in scans for n in {p.name for p, _, _ in scans[s]["items"]})
-        dup = sorted(n for n, c in names.items() if c > 1)
+        where: dict = {}
+        for s in scans:
+            for p, _, _ in scans[s]["items"]:
+                where.setdefault(p.name, set()).add(s)
+        qnames = {p.name for p, _, _ in scans["query"]["items"]}
+        tnames = {p.name for p, _, _ in scans["test"]["items"]}
+        # the VeRi-776 query images are also in image_test: expected; the evaluation drops the query itself (same id and camera)
+        expected = {n for n in qnames & tnames if where[n] == {"query", "test"}} if qnames <= tnames else set()
+        dup = sorted(n for n, w in where.items() if len(w) > 1 and n not in expected)
+        if expected:
+            say(f"{len(expected)} query images are also in image_test (VeRi-776: the query set is a subset of the test set; the evaluation drops "
+                "the query itself because it has the same id and camera as the gallery entry)")
         if dup:
             warnings.append(f"{len(dup)} file names occur in more than one split (first 10: {dup[:10]})")
             say(f"WARNING {warnings[-1]}")
