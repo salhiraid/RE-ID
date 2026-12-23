@@ -11,6 +11,10 @@ the dataset renames every train pid to the STRING "veri_<int(pid)>" and CommData
 The teacher's 575 classifier rows follow that order (see train_pid_map). Query / test labels are the raw int pids.
 Cameras are 0-indexed like FastReID (c001 -> 0).
 
+Label order: `label_order="string"` (default, the rule above) or `"numeric"` (classes sorted by int pid, which is what an older FastReID with
+plain int pids would give). If the teacher's classifier rows follow another order than the dataset's, nothing lines up (teacher top-1 at chance):
+`python -m distill.check_labels` finds the order and the missing pid from the teacher itself (config keys data.label_order, data.exclude_pids).
+
 Label count: the released teacher has 575 classifier rows but the official VeRi-776 image_train has 576 ids, so on a full
 copy the sorted-string relabel can shift every class after a missing id. Use `exclude_pids` (raw pids dropped from TRAIN only,
 before the relabel) and `check_label_count`; `python -m distill.check_labels` finds the shift against the real teacher.
@@ -63,11 +67,16 @@ def parse_dir(directory) -> list[tuple[Path, int, int]]:
     return out
 
 
-def train_pid_map(pids) -> dict[int, int]:
-    """raw pid -> class index, FastReID's rule: sorted(f"veri_{pid}") (string order), enumerate."""
-    names = sorted({f"veri_{int(p)}" for p in pids})
-    index = {n: i for i, n in enumerate(names)}
-    return {int(p): index[f"veri_{int(p)}"] for p in set(pids)}
+LABEL_ORDERS = ("string", "numeric")
+
+
+def train_pid_map(pids, order: str = "string") -> dict[int, int]:
+    """raw pid -> class index. order "string": FastReID's rule, sorted(f"veri_{pid}") (string order), enumerate; "numeric": sorted by int pid."""
+    if order not in LABEL_ORDERS:
+        raise ValueError(f"label_order must be one of {list(LABEL_ORDERS)}, got {order!r}")
+    uniq = {int(p) for p in pids}
+    ranked = sorted(uniq, key=int) if order == "numeric" else sorted(uniq, key=lambda p: f"veri_{p}")
+    return {p: i for i, p in enumerate(ranked)}
 
 
 class ToTensor255:
@@ -111,9 +120,10 @@ def read_image(path) -> Image.Image:
 
 class VeRiDataset(Dataset):
     """split in train | query | test. Items: (img, label, cam0, path). Train label = FastReID class index, else raw pid.
-    exclude_pids: raw int pids dropped from the TRAIN split before the relabel (ignored for query / test)."""
+    exclude_pids: raw int pids dropped from the TRAIN split before the relabel (ignored for query / test).
+    label_order: "string" (FastReID's) or "numeric", how the train classes are ordered (see the module docstring)."""
 
-    def __init__(self, root, split: str = "train", transform=None, exclude_pids=(), items=None):
+    def __init__(self, root, split: str = "train", transform=None, exclude_pids=(), items=None, label_order: str = "string"):
         if split not in SPLIT_DIRS:
             raise ValueError(f"split must be one of {sorted(SPLIT_DIRS)}, got {split!r}")
         self.root, self.split, self.transform = Path(root), split, transform
@@ -126,9 +136,10 @@ class VeRiDataset(Dataset):
         self.paths = [p for p, _, _ in items]
         self.pids = [pid for _, pid, _ in items]  # raw
         self.cams = [c for _, _, c in items]
-        self.pid_map = train_pid_map(self.pids) if split == "train" else None
+        self.pid_map = train_pid_map(self.pids, label_order) if split == "train" else None
         self.labels = [self.pid_map[p] for p in self.pids] if self.pid_map else list(self.pids)
         self.num_classes = len(self.pid_map) if self.pid_map else None
+        self.label_order = label_order
 
     def __len__(self):
         return len(self.paths)
@@ -144,6 +155,8 @@ def check_label_count(ds: VeRiDataset, teacher_num_classes: int) -> None:
     if ds.num_classes != teacher_num_classes:
         raise ValueError(
             f"train set has {ds.num_classes} identities but the teacher has {teacher_num_classes} classifier rows: the "
-            f"sorted-string pid relabel would be shifted after the missing id. Find the extra / missing pid with "
-            f"`python -m distill.check_labels --data-root {ds.root}` and drop it with VeRiDataset(..., exclude_pids=[<pid>]) / config `data.exclude_pids: [<pid>]`. "
+            f"pid relabel would be shifted after the missing id. Find the extra / missing pid AND the class order of the teacher's rows with "
+            f"`python -m distill.check_labels --data-root {ds.root}`; drop the pid with VeRiDataset(..., exclude_pids=[<pid>]) / config "
+            f"`data.exclude_pids: [<pid>]`, and if the rows follow the numeric pid order (not FastReID's string order) set config "
+            f"`data.label_order: numeric` / VeRiDataset(..., label_order='numeric'). "
             f"Count the ids on disk with: ls {ds.root}/image_train | cut -d_ -f1 | sort -u | wc -l")

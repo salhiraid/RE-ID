@@ -136,7 +136,7 @@ def write_samples(out: Path, train_ds, query_ds, gallery_ds, matches, seed: int)
         _grid(rows).save(out / "samples_eval.jpg", quality=90)
 
 
-def check(data_root, n_decode: int = 200, seed: int = 0, exclude_pids=(), out=None, say=print) -> dict:
+def check(data_root, n_decode: int = 200, seed: int = 0, exclude_pids=(), out=None, say=print, label_order: str = "string") -> dict:
     """Run all checks; returns the result dict (keys splits, warnings, errors, ...). `say` receives every report line."""
     root = Path(data_root)
     errors, warnings = [], []
@@ -168,12 +168,12 @@ def check(data_root, n_decode: int = 200, seed: int = 0, exclude_pids=(), out=No
             warnings.append(f"{folder}: {st['parsed']} images / {st['ids']} ids, the official VeRi-776 has {want_img} / {want_ids}")
         if split == "train":
             kept = [it for it in sc["items"] if it[1] not in {int(p) for p in exclude_pids}]
-            pid_map = train_pid_map([it[1] for it in kept])
+            pid_map = train_pid_map([it[1] for it in kept], label_order)
             pairs = sorted(pid_map.items(), key=lambda kv: kv[1])
             st["labels"] = len(pid_map)
             st["relabel_first5"], st["relabel_last5"] = pairs[:5], pairs[-5:]
             say(f"train labels after exclude_pids: {len(pid_map)} (the teacher has {TEACHER_CLASSES})")
-            say("relabel (FastReID string order) first 5 pid -> label: " + ", ".join(f"{p} -> {l}" for p, l in pairs[:5]))
+            say(f"relabel ({label_order} order) first 5 pid -> label: " + ", ".join(f"{p} -> {l}" for p, l in pairs[:5]))
             say("relabel last 5 pid -> label: " + ", ".join(f"{p} -> {l}" for p, l in pairs[-5:]))
             if len(pid_map) != TEACHER_CLASSES:
                 warnings.append(f"{folder}: {len(pid_map)} train labels, the FastReID teacher expects {TEACHER_CLASSES} classifier rows: set data.exclude_pids "
@@ -228,7 +228,7 @@ def check(data_root, n_decode: int = 200, seed: int = 0, exclude_pids=(), out=No
         if not sc["items"]:
             continue
         ex = exclude_pids if split == "train" else ()
-        datasets[split] = (VeRiDataset(root, split, ev, ex, items=sc["items"]), VeRiDataset(root, split, tr, ex, items=sc["items"]))
+        datasets[split] = (VeRiDataset(root, split, ev, ex, items=sc["items"], label_order=label_order), VeRiDataset(root, split, tr, ex, items=sc["items"], label_order=label_order))
         dc = res["splits"][split]["decode"] = decode_check(*datasets[split], n_decode, seed)
         say(f"{SPLIT_DIRS[split]}: checked {dc['checked']}, failed {len(dc['failed'])}" + (f", original size (W, H) min {dc['size_wh']['min']} max {dc['size_wh']['max']}" if "size_wh" in dc else ""))
         if dc["failed"]:
@@ -260,6 +260,7 @@ def main(argv=None) -> int:
     ap.add_argument("--n-decode", type=int, default=200, help="random images per split to decode (default 200)")
     ap.add_argument("--out", help="folder for samples_train.jpg, samples_eval.jpg, report.md, check_data.json")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--label-order", choices=("string", "numeric"), default="string", help="train class order (as data.label_order); default string = FastReID's")
     ap.add_argument("--exclude-pids", type=int, nargs="*", default=[], help="raw pids dropped from the train split (as data.exclude_pids)")
     args = ap.parse_args(argv)
     lines: list[str] = []
@@ -268,7 +269,7 @@ def main(argv=None) -> int:
         lines.append(line)
         print(line, flush=True)
 
-    res = check(args.data_root, args.n_decode, args.seed, args.exclude_pids, args.out, say)
+    res = check(args.data_root, args.n_decode, args.seed, args.exclude_pids, args.out, say, args.label_order)
     if args.out:
         (Path(args.out) / "report.md").write_text("# VeRi data check\n\n```\n" + "\n".join(lines) + "\n```\n", encoding="utf-8")
     return 1 if res["errors"] else 0

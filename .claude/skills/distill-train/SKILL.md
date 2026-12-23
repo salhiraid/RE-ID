@@ -29,9 +29,13 @@ WARNINGS (the 576 vs 575 ids one is handled in step 1).
 ```bash
 python -m distill.check_labels --data-root $VERI_ROOT --device cuda
 ```
-The teacher has 575 classifier rows, the official VeRi-776 train has 576 ids. If it prints `try exclude_pids: [<pid>]`, add `data.exclude_pids: [<pid>]` to the
-configs (or `--set 'data.exclude_pids=[<pid>]'`) and re-run with `--exclude-pids <pid>`: the accuracy must be near 1. `distill.train` aborts with a clear message
-on a class-count mismatch and on a failed teacher top-1 guard.
+The teacher has 575 classifier rows, the official VeRi-776 train has 576 ids, and the rows may follow another class ORDER than FastReID's pinned string order
+(`veri_10 < veri_100 < veri_2`): the numeric pid order is the usual alternative. The tool takes the teacher's modal argmax row per class and tests "order string / numeric, pid p
+missing" for every p. If the best hypothesis explains >= 90% of the classes it prints the flags, e.g. `--set data.label_order=numeric --set 'data.exclude_pids=[389]'` (add them
+to the configs or pass them to `train_distill.sh`) and the confirmation `--label-order numeric --exclude-pids 389`: accuracy ~1.0, exit 0. If it says the classifier does not
+match these identities at all, check the features with `python -m distill.eval_veri --model teacher ...` and train with `--set loss.weights.logit=0 --set teacher.sanity_min_acc=0`
+(only the logit term and the guard use the teacher classifier). `--dump table.json` writes the per-class table. `distill.train` aborts with a clear message on a class-count
+mismatch and on a failed teacher top-1 guard. Details: `docs/DISTILLATION.md` section 6.
 
 ## 2. Teacher reference (the 2048-d row of the table)
 

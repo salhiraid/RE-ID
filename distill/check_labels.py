@@ -1,6 +1,15 @@
 """Diagnostic: does our train label map line up with the teacher's classifier rows?
 
-    .venv-models/bin/python -m distill.check_labels --data-root /data/VeRi [--n 2000] [--device cuda]   # REID_WEIGHTS / REID_REPO env
+    .venv-models/bin/python -m distill.check_labels --data-root /data/VeRi [--n 2000] [--device cuda] [--dump table.json]   # REID_WEIGHTS / REID_REPO env
+    ... --label-order numeric --exclude-pids 389        # confirm a candidate: accuracy ~1.0 and exit code 0 when it is right
+
+Data-driven (nothing is assumed about the teacher's training copy): for every train class (by pid) it takes the teacher's MODAL argmax row and its
+purity (share of the class's images with that row), prints their statistics, and tests the hypotheses "the rows follow the STRING order
+(veri_10 < veri_100 < veri_2, the pinned FastReID code) / the NUMERIC order (plain int pids), with pid p missing (every train pid, or none)":
+the expected row of pid q is its rank among the kept pids. Per hypothesis: classes whose modal row equals the expected row, and the image top-1.
+The best 3 are printed; when the best explains >= 90% of the classes the exact `--set data.label_order=... --set data.exclude_pids=[...]` is printed,
+when none explains 50% the teacher classifier does not match these identities (see the message for what to do). --dump writes the per-class table.
+Older single-shift analysis (below) is kept for the plain "one id missing, same order" case.
 
 Runs the teacher on about n train images (evenly spread over the classes, eval transform). For each of our sorted-string
 classes it takes the MODAL teacher argmax row and prints: number of classes (ours vs the teacher's), how many classes map to
@@ -13,6 +22,8 @@ accuracy is below 0.5, so a script can abort on it.
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 from collections import Counter, defaultdict
 
 import numpy as np
@@ -46,6 +57,46 @@ def analyse(labels, preds, top_logits, pids_by_label) -> dict:
     return out
 
 
+def class_table(pids, preds, top_logits) -> list[dict]:
+    """Per train class, sorted by pid: modal teacher row, purity (share of its images with that row), mean top logit, number of images."""
+    pids, preds, top = np.asarray(pids), np.asarray(preds), np.asarray(top_logits)
+    table = []
+    for pid in sorted(set(pids.tolist())):
+        sel = pids == pid
+        row, count = Counter(preds[sel].tolist()).most_common(1)[0]
+        table.append({"pid": int(pid), "modal_row": int(row), "purity": count / int(sel.sum()), "mean_top_logit": float(top[sel].mean()), "images": int(sel.sum())})
+    return table
+
+
+def hypotheses(pids, preds, top: int = 3) -> list[dict]:
+    """Score "rows follow <order> with pid p missing" for order in string / numeric and p in every train pid or None.
+    Expected row of pid q = rank of q among the kept pids in that order. Score: share of the kept classes whose modal row is the expected one
+    ("class_score"), and top-1 over the images of kept classes ("image_acc"). -> the `top` best, best first."""
+    pids, preds = np.asarray(pids), np.asarray(preds)
+    classes = np.array(sorted(set(pids.tolist())))
+    img_class = np.searchsorted(classes, pids)
+    modal = np.array([Counter(preds[pids == c].tolist()).most_common(1)[0][0] for c in classes])
+    out = []
+    for order in ("string", "numeric"):
+        ranked = sorted(classes.tolist(), key=int if order == "numeric" else (lambda p: f"veri_{p}"))
+        pos = np.empty(len(classes), dtype=int)
+        pos[np.searchsorted(classes, ranked)] = np.arange(len(classes))
+        for e in [None, *range(len(classes))]:
+            kept = np.ones(len(classes), dtype=bool) if e is None else classes != classes[e]
+            expected = pos if e is None else pos - (pos > pos[e])
+            out.append({"order": order, "excluded_pid": None if e is None else int(classes[e]),
+                        "class_score": float(((expected == modal) & kept).sum() / kept.sum()),
+                        "classes": int(((expected == modal) & kept).sum()), "kept": int(kept.sum()),
+                        "image_acc": float(((expected[img_class] == preds) & kept[img_class]).sum() / max(1, kept[img_class].sum()))})
+    out.sort(key=lambda h: (-h["class_score"], -h["image_acc"], h["order"] != "string", h["excluded_pid"] is not None))
+    return out[:top]
+
+
+def flags(h: dict) -> str:
+    out = f"--set data.label_order={h['order']}"
+    return out if h["excluded_pid"] is None else out + f" --set 'data.exclude_pids=[{h['excluded_pid']}]'"
+
+
 @torch.no_grad()
 def run(teacher, ds: VeRiDataset, n: int = 2000, batch: int = 32, device: str = "cpu") -> dict:
     per_class = defaultdict(list)
@@ -56,18 +107,48 @@ def run(teacher, ds: VeRiDataset, n: int = 2000, batch: int = 32, device: str = 
     for ids in per_class.values():  # m images per class, evenly spaced
         idx += [ids[j] for j in np.unique(np.linspace(0, len(ids) - 1, min(m, len(ids))).astype(int))]
     idx.sort()
-    labels, preds, top = [], [], []
+    labels, preds, top, pids = [], [], [], []
     for s in range(0, len(idx), batch):
         items = [ds[i] for i in idx[s:s + batch]]
         _, logits = teacher(torch.stack([it[0] for it in items]).to(device))
         v, a = logits.max(1)
         labels += [it[1] for it in items]
+        pids += [ds.pids[i] for i in idx[s:s + batch]]
         preds += a.cpu().tolist()
         top += v.cpu().tolist()
     pids_by_label = {l: p for p, l in ds.pid_map.items()}
     res = analyse(labels, preds, top, pids_by_label)
-    res.update(num_images=len(idx), num_classes_ours=ds.num_classes, num_classes_teacher=teacher.num_classes)
+    res.update(num_images=len(idx), num_classes_ours=ds.num_classes, num_classes_teacher=teacher.num_classes, label_order=ds.label_order)
+    table = res["table"] = class_table(pids, preds, top)
+    rows = [t["modal_row"] for t in table]
+    res["purity"] = {"mean": float(np.mean([t["purity"] for t in table])), "ge_half": sum(t["purity"] >= 0.5 for t in table),
+                     "distinct_rows": len(set(rows)), "injective": len(set(rows)) == len(rows)}
+    res["hypotheses"] = hypotheses(pids, preds)
     return res
+
+
+def hypothesis_lines(res: dict) -> list[str]:
+    lines = []
+    pu = res["purity"]
+    lines.append(f"per class (modal teacher row): mean purity {pu['mean']:.3f}, classes with purity >= 0.5: {pu['ge_half']}/{res['classes']}, "
+                 f"distinct modal rows {pu['distinct_rows']}, injective: {pu['injective']}")
+    lines.append("first 10 classes by pid (pid, modal row, purity): " + ", ".join(f"({t['pid']}, {t['modal_row']}, {t['purity']:.2f})" for t in res["table"][:10]))
+    lines.append(f"hypotheses (rows follow ORDER, pid p missing; now using label_order={res['label_order']}), best 3:")
+    for h in res["hypotheses"]:
+        lines.append(f"  order={h['order']:<7} missing pid={h['excluded_pid']!s:<5} classes explained {h['classes']}/{h['kept']} ({h['class_score']:.1%}), image top-1 {h['image_acc']:.3f}")
+    best = res["hypotheses"][0]
+    if best["class_score"] >= 0.9:
+        lines.append(f"BEST HYPOTHESIS explains {best['class_score']:.1%} of the classes. Use: {flags(best)}\n"
+                     f"  confirm with: python -m distill.check_labels --data-root {res.get('data_root', '<VeRi>')} --label-order {best['order']}"
+                     + ("" if best["excluded_pid"] is None else f" --exclude-pids {best['excluded_pid']}") + "  (accuracy ~1.0, exit 0)")
+    elif best["class_score"] >= 0.5:
+        lines.append(f"Best hypothesis explains only {best['class_score']:.1%} of the classes (partial match, e.g. several missing ids): {flags(best)}")
+    else:
+        lines.append(f"NO hypothesis explains {50}% of the classes (best {best['class_score']:.1%}): the teacher classifier does not match these identities at all "
+                     "(string / numeric order, any single missing id): the classifier may be unusable. Check that the FEATURES are fine with "
+                     "`python -m distill.eval_veri --model teacher --data-root <VeRi>` (retrieval mAP / rank-1); if they are, train without the teacher's "
+                     "classifier: --set loss.weights.logit=0 --set teacher.sanity_min_acc=0 (embedding / relation distillation and the hard-label losses do not use it).")
+    return lines
 
 
 def report(res: dict) -> str:
@@ -77,6 +158,8 @@ def report(res: dict) -> str:
              f"classes mapping to themselves (row == label): {res['identity']}/{res['classes']}",
              f"offset (row - label) histogram{top}: {hist}",
              f"teacher ID top-1 accuracy: {res['accuracy']:.3f}"]
+    if "purity" in res:
+        lines += hypothesis_lines(res)
     sh = res["shift"]
     if sh:
         where = f"teacher rows skip/shift at class index {sh['class_index']} (pid {sh['pid']})"
@@ -95,14 +178,19 @@ def main(argv=None, teacher=None) -> int:
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--exclude-pids", type=int, nargs="*", default=[], help="check a candidate exclusion")
+    ap.add_argument("--label-order", choices=("string", "numeric"), default="string", help="check a candidate class order (data.label_order)")
+    ap.add_argument("--dump", help="write the per-class table (pid, modal row, purity, ...) and the hypotheses to this json")
     args = ap.parse_args(argv)
     if teacher is None:
         from .teacher import build_teacher_cli
 
         teacher = build_teacher_cli(args.device)
-    ds = VeRiDataset(args.data_root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=args.exclude_pids)
+    ds = VeRiDataset(args.data_root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=args.exclude_pids, label_order=args.label_order)
     res = run(teacher, ds, args.n, args.batch, args.device)
+    res["data_root"] = args.data_root
     print(report(res))
+    if args.dump:
+        Path(args.dump).write_text(json.dumps({k: res[k] for k in ("table", "hypotheses", "purity", "histogram", "accuracy", "label_order")}, indent=1, default=str) + "\n")
     return 0 if res["accuracy"] >= 0.5 else 1
 
 

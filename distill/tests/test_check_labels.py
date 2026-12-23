@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
+from pathlib import Path
+
+import numpy as np
 
 import torch
 
@@ -56,6 +60,33 @@ class AnalyseTests(unittest.TestCase):
         self.assertIn("10 most frequent of 15 offsets", line)
         self.assertEqual(line.count(":") - 1, 10)  # label + 10 "offset: count" pairs
 
+    def test_no_hypothesis_matches_prints_the_unusable_message(self):
+        rng = np.random.default_rng(0)
+        pids = [p for p in range(100, 200) for _ in range(4)]
+        preds = rng.integers(0, 99, size=len(pids)).tolist()  # unrelated to any order
+        best = check_labels.hypotheses(pids, preds)
+        self.assertLess(best[0]["class_score"], 0.5)
+        self.assertEqual(len(best), 3)
+        labels = [p - 100 for p in pids]
+        res = check_labels.analyse(labels, preds, [1.0] * len(pids), {l: l + 100 for l in range(100)})
+        table = check_labels.class_table(pids, preds, [1.0] * len(pids))
+        res.update(num_images=len(pids), num_classes_ours=100, num_classes_teacher=99, label_order="string", table=table, hypotheses=best,
+                   purity={"mean": 0.2, "ge_half": 0, "distinct_rows": 60, "injective": False})
+        text = check_labels.report(res)
+        self.assertIn("does not match these identities at all", text)
+        self.assertIn("distill.eval_veri --model teacher", text)
+        self.assertIn("loss.weights.logit=0", text)
+        self.assertNotIn("BEST HYPOTHESIS", text)
+
+    def test_hypotheses_string_vs_numeric_hand_check(self):
+        pids = [2, 10, 100, 33, 5, 7]
+        string_rows = {10: 0, 100: 1, 2: 2, 33: 3, 5: 4, 7: 5}
+        h = check_labels.hypotheses(pids, [string_rows[p] for p in pids], top=1)[0]
+        self.assertEqual((h["order"], h["excluded_pid"], h["class_score"]), ("string", None, 1.0))
+        numeric_rows = {2: 0, 5: 1, 7: 2, 10: 3, 33: 4, 100: 5}
+        h = check_labels.hypotheses(pids, [numeric_rows[p] for p in pids], top=1)[0]
+        self.assertEqual((h["order"], h["excluded_pid"], h["class_score"]), ("numeric", None, 1.0))
+
     def test_modal_row_ignores_a_stray_prediction(self):
         labels = [0, 0, 0, 1, 1, 1]
         r = check_labels.analyse(labels, [0, 0, 1, 1, 1, 1], [1.0] * 6, {0: 5, 1: 6})
@@ -67,6 +98,7 @@ class RunTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
+        cls._tmp = cls.tmp
         cls.root = make_fake_veri(cls.tmp.name)
 
     @classmethod
@@ -104,6 +136,37 @@ class RunTests(unittest.TestCase):
         # and the suggested fix aligns the labels
         code, out = self._main(teacher, "--exclude-pids", "2")
         self.assertIn("5/5", out)
+        self.assertIn("top-1 accuracy: 1.000", out)
+
+    def test_numeric_order_teacher_with_one_missing_pid_is_diagnosed(self):
+        # pids in numeric order without 33: rows 2, 5, 7, 10, 100 -> our string labels 2, 4, 5, 0, 1 (33 has string label 3)
+        teacher = ColumnTeacher([2, 4, 5, 0, 1])
+        dump = Path(self._tmp.name) / "table.json"
+        code, out = self._main(teacher, "--dump", str(dump))
+        best = [l for l in out.splitlines() if l.startswith("  order=")][0]
+        self.assertIn("order=numeric", best)
+        self.assertIn("missing pid=33", best)
+        self.assertIn("5/5", best)
+        self.assertIn("--set data.label_order=numeric --set 'data.exclude_pids=[33]'", out)
+        self.assertIn("--label-order numeric --exclude-pids 33", out)
+        table = json.loads(dump.read_text())["table"]
+        self.assertEqual([t["pid"] for t in table], [2, 5, 7, 10, 33, 100])
+        self.assertEqual([t["modal_row"] for t in table][:3], [0, 1, 2])  # pids 2, 5, 7 -> rows 0, 1, 2
+        # the printed flags, applied, align everything: accuracy 1.0, exit 0
+        code, out = self._main(teacher, "--label-order", "numeric", "--exclude-pids", "33")
+        self.assertEqual(code, 0)
+        self.assertIn("top-1 accuracy: 1.000", out)
+        self.assertIn("classes with purity >= 0.5: 5/5", out)
+        self.assertIn("injective: True", out)
+
+    def test_numeric_order_teacher_without_a_missing_pid(self):
+        teacher = ColumnTeacher([2, 4, 5, 0, 3, 1])  # all six pids, numeric order
+        code, out = self._main(teacher)
+        self.assertIn("order=numeric", [l for l in out.splitlines() if l.startswith("  order=")][0])
+        self.assertIn("--set data.label_order=numeric", out)
+        self.assertNotIn("exclude_pids=[", out)
+        code, out = self._main(teacher, "--label-order", "numeric")
+        self.assertEqual(code, 0)
         self.assertIn("top-1 accuracy: 1.000", out)
 
     def test_dataset_missing_an_id_the_teacher_has(self):

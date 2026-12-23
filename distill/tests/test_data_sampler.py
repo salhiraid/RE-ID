@@ -161,5 +161,29 @@ class SamplerTests(unittest.TestCase):
             self.assertEqual(len(set(y.tolist())), 4)
 
 
+class LabelOrderTests(unittest.TestCase):
+    pids = [2, 10, 100, 33, 5, 7]
+
+    def test_string_and_numeric_relabel_hand_checked(self):
+        self.assertEqual(data.train_pid_map(self.pids), {10: 0, 100: 1, 2: 2, 33: 3, 5: 4, 7: 5})  # veri_10 < veri_100 < veri_2 < veri_33 ...
+        self.assertEqual(data.train_pid_map(self.pids, "string"), data.train_pid_map(self.pids))
+        self.assertEqual(data.train_pid_map(self.pids, "numeric"), {2: 0, 5: 1, 7: 2, 10: 3, 33: 4, 100: 5})
+        with self.assertRaises(ValueError):
+            data.train_pid_map(self.pids, "alphabetical")
+
+    def test_dataset_label_order_and_exclude(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = make_fake_veri(td)
+            ds = data.VeRiDataset(root, "train", label_order="numeric", exclude_pids=[33])
+            self.assertEqual(ds.pid_map, {2: 0, 5: 1, 7: 2, 10: 3, 100: 4})  # relabel AFTER the exclusion
+            self.assertEqual(ds.num_classes, 5)
+            self.assertEqual([ds.labels[i] for i in range(len(ds)) if ds.pids[i] == 100][0], 4)
+            q = data.VeRiDataset(root, "query", label_order="numeric")
+            self.assertEqual(q.labels, q.pids)  # query / test keep the raw pids
+            with self.assertRaises(ValueError) as ctx:
+                data.check_label_count(data.VeRiDataset(root, "train"), 5)
+            self.assertIn("label_order", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

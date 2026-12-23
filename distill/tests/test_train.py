@@ -79,6 +79,7 @@ class ConfigTests(unittest.TestCase):
             "student.embed_dim ": (0, "null or an integer >= 1"),
             "student.embed_dim  ": ("128", "student.embed_dim must be int"),
             "loss.smoothing": ("l2", "loss.smoothing must be one of"),
+            "data.label_order": ("alpha", "data.label_order must be one of"),
             "loss.weights": ({"foo": 1}, "unknown loss weights"),
             "loss.triplet_margin": ("a", "must be float"),
             "loss.embed_kind": ("l3", "loss.embed_kind must be one of"),
@@ -279,6 +280,21 @@ class TrainRunTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "exp" / "t" / "last.pth").exists())
             cfg = tiny(tmp, self.root, **{"teacher.sanity_min_acc": 0})  # explicit skip trains anyway
             train.run(cfg, teacher=Rolled())
+            self.assertTrue((Path(tmp) / "exp" / "t" / "last.pth").is_file())
+
+    def test_label_order_numeric_matches_a_teacher_with_numeric_rows(self):
+        class NumericRows(StubTeacher):  # rows follow the NUMERIC pid order 2, 5, 7, 10, 33, 100 (string labels 2, 4, 5, 0, 3, 1)
+            def forward(self, x):
+                feat, logits = super().forward(x)
+                return feat, logits[:, [2, 4, 5, 0, 3, 1]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as ctx:  # the default string order does not line up: the guard catches it
+                train.run(tiny(tmp, self.root), teacher=NumericRows())
+            self.assertIn("sanity", str(ctx.exception))
+            cfg = tiny(tmp, self.root, **{"data.label_order": "numeric", "train.epochs": 1, "train.warmup_epochs": 0})
+            self.assertEqual(cfg["data"]["label_order"], "numeric")
+            train.run(cfg, teacher=NumericRows())  # accuracy 1.0 under the numeric order
             self.assertTrue((Path(tmp) / "exp" / "t" / "last.pth").is_file())
 
     def test_class_count_mismatch_and_missing_root(self):

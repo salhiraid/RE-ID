@@ -64,7 +64,7 @@ NULL_TYPES = {"id": str, "device": str, "data.root": str, "teacher.weights": str
 NUMBER = {"train.warmup_epochs", "student.cls_scale"}  # default is an int but fractions are fine
 OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / build_transform
 ENUMS = {"student.source": ("auto", "torchreid", "timm", "torchvision"), "train.optimizer": ("sgd", "adamw"),
-         "loss.embed_kind": ("cosine", "l2"), "loss.relation_kind": ("kl", "mse"), "loss.smoothing": ("fastreid", "torch")}
+         "loss.embed_kind": ("cosine", "l2"), "loss.relation_kind": ("kl", "mse"), "loss.smoothing": ("fastreid", "torch"), "data.label_order": ("string", "numeric")}
 MINIMA = {"seed": 0, "data.num_workers": 0, "teacher.sanity_images": 0, "teacher.sanity_min_acc": 0, "train.p": 2, "train.k": 1,
           "train.epochs": 1, "train.batches_per_epoch": 1, "train.lr": 0, "train.momentum": 0, "train.weight_decay": 0,
           "train.warmup_epochs": 0, "train.warmup_start_factor": 0, "train.min_lr": 0, "train.grad_clip": 0, "student.cls_scale": 0,
@@ -365,13 +365,15 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         teacher = build_teacher(tc["weights"], tc["repo"], str(device))
     teacher.to(device).eval()
 
-    train_ds = VeRiDataset(root, "train", build_transform({**d["aug"], "size": TEACHER_SIZE}, train=True), exclude_pids=d["exclude_pids"])
+    train_ds = VeRiDataset(root, "train", build_transform({**d["aug"], "size": TEACHER_SIZE}, train=True), exclude_pids=d["exclude_pids"],
+                          label_order=d["label_order"])
     try:
         check_label_count(train_ds, teacher.num_classes)  # first: a different count shifts every label after the gap
     except ValueError as exc:
         die(str(exc))
     if tc["sanity_min_acc"] > 0 and tc["sanity_images"] > 0:
-        plain = VeRiDataset(root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=d["exclude_pids"])
+        plain = VeRiDataset(root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=d["exclude_pids"],
+                            label_order=d["label_order"])
         acc = id_sanity(teacher, plain, tc["sanity_images"], 32, str(device))
         log(f"[teacher] ID top-1 on {min(tc['sanity_images'], len(plain))} train images: {acc:.3f} (min {tc['sanity_min_acc']})")
         if acc < tc["sanity_min_acc"]:

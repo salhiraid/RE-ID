@@ -10,6 +10,8 @@ deterministic: false        # true: torch deterministic algorithms (slower)
 data:
   root: null                # VeRi-776 folder with image_train / image_query / image_test; default: env VERI_ROOT
   num_workers: 4
+  label_order: string       # string = FastReID's relabel (veri_10 < veri_100 < veri_2) | numeric = sorted by int pid: the order of the teacher's
+                            # classifier rows; `python -m distill.check_labels` finds it (and exclude_pids) from the teacher itself
   exclude_pids: []          # raw pids dropped from TRAIN before the relabel (the released teacher has 575 classes, the official
                             # VeRi-776 train has 576 ids: find the extra one with `python -m distill.check_labels`)
   aug:                      # teacher-size (256x256) augmentation, FastReID's; 0 switches a step off

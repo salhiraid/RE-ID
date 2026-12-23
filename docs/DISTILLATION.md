@@ -73,6 +73,7 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `id`, `device`, `seed`, `deterministic` | file name, cpu, 0, false | run id, `cpu` / `cuda` / `cuda:N`, seed, torch deterministic algorithms |
 | `data.root` | env `VERI_ROOT` | VeRi-776 folder |
 | `data.num_workers` | 4 | DataLoader workers |
+| `data.label_order` | `string` | train class order: `string` (FastReID's `veri_<pid>` string sort) or `numeric` (int pid); must be the order of the teacher's classifier rows (section 6) |
 | `data.exclude_pids` | `[]` | raw pids dropped from TRAIN before the relabel (section 6) |
 | `data.aug.flip_prob / pad / erase_prob / color_jitter` | 0.5 / 10 / 0.5 / null | teacher-size augmentation, 0 = off |
 | `teacher.weights`, `teacher.repo` | env `REID_WEIGHTS`, `REID_REPO` | teacher checkpoint and fast-reid clone |
@@ -105,13 +106,28 @@ distance clamp of the triplet loss). The default weights are **untuned starting 
 
 ## 6. Label alignment (do this first on the server)
 
-Train labels follow FastReID exactly: the pids are renamed `veri_<pid>` and sorted as **strings** (so `veri_10 < veri_100 < veri_2`), and the teacher's
-575 classifier rows follow that order. The released teacher has 575 rows but the official VeRi-776 `image_train` has **576** identities (the
-FastReID authors' copy lacked one; identity 0389 is suspected, not confirmed). With 576 ids every label after the missing one is shifted by one.
-- `train.py` stops with both counts, the shell check `ls <root>/image_train | cut -d_ -f1 | sort -u | wc -l` and the `exclude_pids` hint.
-- `python -m distill.check_labels --data-root <VeRi>` runs the teacher on train images, finds the offset and prints the pid to put in
-  `data.exclude_pids: [<pid>]`; it exits 1 when the teacher's accuracy is below 0.5. Re-run it with `--exclude-pids <pid>` to confirm (accuracy near 1).
-- `train.py` additionally keeps the teacher top-1 guard (`teacher.sanity_min_acc`).
+The teacher's 575 classifier rows follow *some* order of the train identities, and the dataset labels must use the same one. Two things can differ, and the
+diagnostic finds both from the teacher itself:
+- **Class order** (`data.label_order`): `string` (default) is what the pinned FastReID code does: pids renamed `veri_<pid>` and sorted as **strings**
+  (`veri_10 < veri_100 < veri_2`). `numeric` sorts by the integer pid (2, 5, 7, 10, 33, 100), which an older FastReID with plain int pids would give. The two orders
+  differ for almost every class, so a wrong choice gives a teacher top-1 at chance (about 1/575) and offsets scattered over hundreds of values.
+- **A missing identity** (`data.exclude_pids`): the released teacher has 575 rows, the official VeRi-776 `image_train` has **576** identities (the authors' copy lacked
+  one; 0389 was a guess, not confirmed). A pid is dropped from TRAIN before the relabel; with the right order a missing id is a constant shift after it.
+
+`python -m distill.check_labels --data-root <VeRi> [--n 2000] [--dump table.json]` runs the teacher on about n train images and prints
+1. the old summary (classes, offsets row - label, top-1 under the CURRENT `--label-order` / `--exclude-pids`);
+2. per class (by pid) the teacher's modal argmax row and its purity: mean purity, classes with purity >= 0.5, distinct modal rows, whether the map is injective, the first 10 `(pid, row, purity)`;
+3. the best 3 hypotheses "rows follow ORDER with pid p missing" (order in string / numeric, p = every train pid or none), each scored by the classes whose modal row equals the
+   expected row (rank of the pid among the kept pids) and by image top-1. If the best explains >= 90% of the classes it prints the flags to use, e.g.
+   `--set data.label_order=numeric --set 'data.exclude_pids=[389]'`, and the confirmation command `--label-order numeric --exclude-pids 389` (accuracy ~1.0, exit 0);
+   between 50% and 90% it prints the best flags as a partial match (several ids missing?); below 50% it says the teacher classifier does not match these identities at all
+   (the classifier may be unusable).
+
+If nothing matches: check the features with `python -m distill.eval_veri --model teacher --data-root <VeRi>` (retrieval mAP / rank-1 are independent of the classifier rows),
+and train without the teacher classifier: `--set loss.weights.logit=0 --set teacher.sanity_min_acc=0`. The embedding and relation distillation and the hard-label
+ID / triplet losses (on our own labels and our own student classifier) do not use the teacher's classifier; only the logit term and the sanity guard do.
+`--dump` writes the full per-class table. `train.py` stops on a class-count mismatch (both counts, the shell id count, the `exclude_pids` / `label_order` hint) and keeps the
+teacher top-1 guard (`teacher.sanity_min_acc`). `check_data --label-order` previews the relabel.
 
 ### Step 0: `python -m distill.check_data`
 
