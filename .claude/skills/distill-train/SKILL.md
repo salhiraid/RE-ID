@@ -46,7 +46,7 @@ Expect roughly the FastReID zoo numbers for SBS R50-ibn on VeRi-776 (compare wit
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml       # id = file name -> experiments/osnet_x0_5_e128/
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e256.yaml
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml --resume          # continue after an interruption
-bash scripts/train_distill.sh configs/distill/resnet18_e128.yaml --set train.epochs=2 --set eval.every=1 --device cuda   # quick test
+bash scripts/train_distill.sh configs/distill/resnet18_e128.yaml --set id=smoke --set train.epochs=2 --set train.warmup_epochs=0 --set train.batches_per_epoch=20 --set eval.every=1 --set output.log_md=null --device cuda   # quick test (warmup must be < epochs)
 ```
 Configs: `{osnet_x0_5,resnet18,mobilenetv3,efficientnet_b0}_e128/_e256` and `osnet_x0_25_e128` (x0.25 is only 128 wide: a 256-d embedding would be rank-deficient, so there
 is no e256 for it; compare 128 vs 256 on the other families). `student.embed_dim` is the size of the deployed feature (1..256; more needs

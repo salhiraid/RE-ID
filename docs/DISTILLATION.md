@@ -164,7 +164,7 @@ python -m distill.eval_veri --model teacher --data-root $VERI_ROOT --device cuda
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e256.yaml
 #    the other families: resnet18_e128/_e256, mobilenetv3_e128/_e256, efficientnet_b0_e128/_e256, osnet_x0_25_e128 (x0.25 is only 128 wide)
-#    shorter test run: --set train.epochs=2 --set eval.every=1 ; resume: add --resume
+#    quick smoke run: --set id=smoke --set train.epochs=2 --set train.warmup_epochs=0 --set train.batches_per_epoch=20 --set eval.every=1 --set output.log_md=null (warmup_epochs must be smaller than epochs) ; resume: add --resume
 
 # 4. evaluation (also done inside training) and the comparison table
 python -m distill.eval_veri --model student --checkpoint experiments/osnet_x0_5_e128/best.pth --data-root $VERI_ROOT --device cuda --flip-test
