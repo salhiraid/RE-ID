@@ -9,8 +9,9 @@
 # Environment (defaults point at the files downloaded in models/ and external/):
 #   PY           python of the model environment (default .venv-models/bin/python)
 #   DEVICE       cpu or cuda (default cpu)
-#   MODELS       space-separated subset of: transreid clipreid osnet fastreid (default: the first three;
-#                fastreid needs scripts/download_fastreid_veri.sh first and is trained on VeRi-776)
+#   MODELS       space-separated subset of: transreid clipreid osnet fastreid student (default: the first three;
+#                fastreid needs scripts/download_fastreid_veri.sh first and is trained on VeRi-776;
+#                student = a distilled student, needs STUDENT_CHECKPOINT=experiments/<id>/best.pth, see docs/DISTILLATION.md)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,12 +31,14 @@ declare -A WEIGHTS=(
   [clipreid]="$ROOT/models/clipreid_veri_vit.pth"
   [osnet]=""            # torchreid model zoo downloads its own weights (not vehicle-trained)
   [fastreid]="$ROOT/models/veri_sbs_R50-ibn.pth"
+  [student]="${STUDENT_CHECKPOINT:-}"   # distilled student (distill/train.py); no repository needed
 )
 declare -A REPO=(
   [transreid]="$ROOT/external/TransReID"
   [clipreid]="$ROOT/external/CLIP-ReID"
   [osnet]=""
   [fastreid]="$ROOT/external/fast-reid"
+  [student]=""
 )
 MODEL_NAME_TAG=""
 
@@ -49,6 +52,7 @@ fi
 
 for m in $MODELS; do
   echo "=== $m ==="
+  [[ "$m" != student || -n "${WEIGHTS[student]}" ]] || { echo "set STUDENT_CHECKPOINT=experiments/<id>/best.pth for the student"; exit 1; }
   if [[ -n "${WEIGHTS[$m]}" ]]; then
     [[ -f "${WEIGHTS[$m]}" ]] || { echo "missing checkpoint ${WEIGHTS[$m]}"; exit 1; }
     export REID_WEIGHTS="${WEIGHTS[$m]}"

@@ -1,0 +1,4 @@
+# MobileNetV3-Large 1.0 student (timm), embedding 128-d (Linear 960 -> 128); lower lr than the OSNets: untuned guess.
+base: base.yaml
+student: {backbone: mobilenetv3_large_100, student_input: [256, 128], embed_dim: 128}
+train: {epochs: 100, lr: 0.03}

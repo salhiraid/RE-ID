@@ -90,6 +90,8 @@ Work:
 **GATE 2 — you validate:** dataset list after license check, attribute label sources, benchmark protocol and split.
 
 ### Phase 3 — Model: size sweep, attributes, distillation
+*Status: the distillation framework (3.2 students, 3.3 FastReID VeRi teacher -> student with a 128 / 256-d embedding, 3.5 losses, ONNX inspection) is implemented and CPU-tested (`distill/`, `docs/DISTILLATION.md`); no real VeRi training run yet; 3.1 size sweep and 3.4 attributes not started.*
+
 **3.1 Input template size sweep.** Train and evaluate at input sizes 32, 64, 128, 256 (max 256), with aspect ratio kept or fixed (e.g., 256×128 vs 128×64). Report accuracy vs latency vs params for each size. Expect 32–64 px to be the on-device sweet spot if accuracy holds; the sweep will tell us.
 
 **3.2 Small backbones (students).** OSNet-x0.25 / x0.5, MobileNetV3-Small/Large, EfficientNet-B0, ResNet-18 (pruned), MobileViT-XS / ViT-Tiny. Keep params ≤ 5M (proposed).

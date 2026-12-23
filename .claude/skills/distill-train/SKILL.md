@@ -1,0 +1,71 @@
+---
+name: distill-train
+description: Train and compare distilled student re-ID models (128-d / 256-d embedding) from the FastReID VeRi teacher: label check, teacher reference, training, evaluation, comparison table, use as an encoder. Use when asked to distill, train a student, run distill.train, compare embedding sizes, or use encoders.student.
+---
+
+# Distillation: train and compare students
+
+Run from the repo root on the GPU server. Design, config keys, losses and what is verified: `docs/DISTILLATION.md`.
+
+```bash
+source venv310/bin/activate
+export VERI_ROOT=/data/VeRi                        # image_train / image_query / image_test
+bash scripts/download_fastreid_veri.sh             # teacher checkpoint + fast-reid clone, if missing
+# read by the teacher tools below (check_labels, eval_veri --model teacher); train_distill.sh sets them itself
+export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda
+```
+
+## 1. Label check (first, once per VeRi copy)
+
+```bash
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda
+```
+The teacher has 575 classifier rows, the official VeRi-776 train has 576 ids. If it prints `try exclude_pids: [<pid>]`, add `data.exclude_pids: [<pid>]` to the
+configs (or `--set 'data.exclude_pids=[<pid>]'`) and re-run with `--exclude-pids <pid>`: the accuracy must be near 1. `distill.train` aborts with a clear message
+on a class-count mismatch and on a failed teacher top-1 guard.
+
+## 2. Teacher reference (the 2048-d row of the table)
+
+```bash
+python -m distill.eval_veri --model teacher --data-root $VERI_ROOT --device cuda --out experiments/teacher_reference.json
+```
+Expect roughly the FastReID zoo numbers for SBS R50-ibn on VeRi-776 (compare with `docs/ENCODERS.md`); far lower means a data / checkpoint problem.
+
+## 3. Train the students
+
+```bash
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml       # id = file name -> experiments/osnet_x0_5_e128/
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e256.yaml
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml --resume          # continue after an interruption
+bash scripts/train_distill.sh configs/distill/resnet18_e128.yaml --set train.epochs=2 --set eval.every=1 --device cuda   # quick test
+```
+Configs: `{osnet_x0_5,resnet18,mobilenetv3,efficientnet_b0}_e128/_e256` and `osnet_x0_25_e128` (x0.25 is only 128 wide: a 256-d embedding would be rank-deficient, so there
+is no e256 for it; compare 128 vs 256 on the other families). `student.embed_dim` is the size of the deployed feature (1..256; more needs
+`student.allow_large_embed: true`). An existing `experiments/<id>` is refused: use `--resume` (refused again if data / student / loss / train differ from the saved `config.yaml`: restore them or add
+`--force-resume`), another id or `--set output.overwrite=true`. Weights, lr and
+schedule in `configs/distill/base.yaml` are untuned: watch the first epochs (`log.jsonl`, `--set output.tensorboard=true`) before launching all variants.
+
+## 4. Evaluate and compare
+
+```bash
+python -m distill.eval_veri --model student --checkpoint experiments/osnet_x0_5_e128/best.pth --data-root $VERI_ROOT --device cuda [--flip-test]
+python -m distill.compare --experiments experiments --md experiments/compare.md
+```
+The table has one row per `experiments/*/metrics.json` (student, embed_dim, input, params total / deploy, mAP, rank-1/5/10) and the teacher row when
+`experiments/teacher_reference.json` exists. Each finished run also appends a line to `experiments/LOG.md`.
+
+## 5. Use a student as an encoder
+
+```bash
+REID_WEIGHTS=$PWD/experiments/osnet_x0_5_e128/best.pth REID_DEVICE=cuda python -m problem_extractor.full_eval --config <yaml> \
+  --encoder encoders.student:encode --model-name osnet_x0_5_e128 --work <work> --device cuda --batch 64
+```
+(`full-eval-run` for the rest.) The embedding dimension (128 / 256) is read from the checkpoint; no `REID_REPO` is needed. `python -m distill.export <ckpt>` prints the
+config, parameter counts and feature size.
+
+## Tests (no GPU, no VeRi)
+
+```bash
+.venv-models/bin/python -m unittest discover -s distill/tests -t .
+.venv-models/bin/python -m unittest encoders.tests.test_encoders
+```

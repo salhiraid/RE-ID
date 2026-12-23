@@ -1,7 +1,7 @@
 # Encoders for the evaluation kit
 
-Four encoders produce the embeddings that `reid_eval_kit/export_templates.py` reads (see `reid_eval_kit/TEMPLATE_FORMAT.md`).
-Code: `encoders/osnet.py`, `encoders/transreid.py`, `encoders/clipreid.py`, `encoders/fastreid.py`, shared helpers in `encoders/common.py`.
+Five encoders (osnet, transreid, clipreid, fastreid, student) produce the embeddings that `reid_eval_kit/export_templates.py` reads (see `reid_eval_kit/TEMPLATE_FORMAT.md`).
+Code: `encoders/osnet.py`, `encoders/transreid.py`, `encoders/clipreid.py`, `encoders/fastreid.py`, `encoders/student.py`, shared helpers in `encoders/common.py`.
 Each one is used through `--encoder encoders.<name>:encode`, with the study folder on `PYTHONPATH`.
 
 Common to osnet, transreid and clipreid (fastreid has its own preprocessing, see its section): input 256x128 (H x W), RGB, PIL bicubic resize (aspect ratio not kept), the crop is already cut by the exporter
@@ -131,6 +131,10 @@ scp -r fast-reid USER@SERVER:vehicle-reid-study/external/        # without the .
 ```
 
 On the server check `sha256sum models/veri_sbs_R50-ibn.pth` against `models/SHA256SUMS.txt`, install `termcolor` (`pip install -r requirements-models.txt`, or `requirements-models-cuda.txt` in the `venv310` environment; copy the wheel the same way if pip has no network), then run `bash scripts/download_fastreid_veri.sh`: it keeps both existing items, verifies the sha256 and prints the `export` lines (for a copy without `.git` it only reminds you of the pinned commit).
+
+## student (distilled from the fastreid teacher)
+
+`encoders/student.py`: a small student trained by `distill/` (`docs/DISTILLATION.md`), 128 or 256-d embedding. `REID_WEIGHTS` = the checkpoint `experiments/<id>/best.pth` (the student configuration is stored inside, so no `REID_REPO`); input and resize are the fastreid ones (PIL bicubic to 256x256, then the student resizes to its own input inside the model). `EMBEDDING_DIM` is read from the checkpoint. `scripts/run_zero_shot.sh` takes `MODELS="student"` with `STUDENT_CHECKPOINT`. Like fastreid it is trained on VeRi-776.
 
 ## Zero-shot or trained on VeRi-776
 

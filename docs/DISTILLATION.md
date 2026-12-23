@@ -1,0 +1,182 @@
+# Distillation: FastReID teacher (2048-d) -> small student with a 128 / 256-d embedding
+
+Code in `distill/`, configs in `configs/distill/`, encoder `encoders/student.py`, server wrapper `scripts/train_distill.sh`, skill `.claude/skills/distill-train`.
+Phase 3 of `docs/PLAN.md` (3.2 students, 3.3 distillation, 3.5 losses). Status: the framework is implemented and tested on CPU with synthetic
+data; nothing has been trained on real VeRi-776 yet (see section 10).
+
+## 1. Design
+
+- **Teacher**: FastReID SBS R50-ibn trained on VeRi-776 (`encoders/fastreid.py`, pinned commit 41c3d6f), frozen, run online under `no_grad` on the
+  same augmented batch as the student. Output: the 2048-d BN-neck feature and 575 class logits.
+- **Student**: backbone (torchreid OSNet, timm or torchvision) -> global average pool -> `Linear(C, embed_dim)` (only when `embed_dim` is set
+  and differs from the backbone width C) -> BatchNorm1d neck (bias frozen, as FastReID's bnneck). The **deployed feature is the BN-neck output of size
+  `embed_dim`** (`Student.encode`, `encoders.student`). Training-only heads sit on that feature: a classifier `Linear(embed_dim, 575)` and a
+  projector `Linear(embed_dim, 2048)`.
+- **Own small trainer**, not FastReID's FastDistill (which needs apex / faiss and only has a logit JS-divergence).
+- Data: VeRi-776 in FastReID layout (`<root>/image_train|image_query|image_test/<pid>_c<cam>_*.jpg`), P x K identity batches.
+
+## 2. The embedding-size study (why 128 and 256)
+
+The tracker keeps an embedding per crop per track; its size sets memory, matching cost and the tolerance of INT8 quantisation. 256 is the
+maximum we allow (`student.embed_dim` above 256 is refused unless `allow_large_embed: true`). The study trains the same backbone twice,
+`embed_dim` 128 and 256, from the same 2048-d teacher, and compares VeRi mAP / rank-1 and the cost (`python -m distill.compare`). Backbone widths are 128
+(OSNet x0.25), 256 (OSNet x0.5), 512 (ResNet-18), 960 (MobileNetV3-Large), 1280 (EfficientNet-B0): `embed_dim` equal to the width adds no layer
+(the "native" variants `osnet_x0_25_e128`, `osnet_x0_5_e256`), a different one adds one bias-free linear layer, which **is deployed** and counted in
+`params deploy`.
+
+**OSNet x0.25 is 128 wide, so only a 128-d embedding is meaningful there**: a 256-d embedding of a 128-d vector is a linear map of rank <= 128 (extra
+dimensions carry no information). There is no `osnet_x0_25_e256` config, and `models.py` logs a WARNING whenever `embed_dim` is larger than the backbone width. The
+128 vs 256 comparison should use `osnet_x0_5`, `resnet18`, `mobilenetv3` or `efficientnet_b0` (each has an `_e128` and an `_e256` config; for `osnet_x0_5`
+the e256 one is the native width).
+
+How distillation works across different dimensions (student 128 / 256, teacher 2048): the student and teacher features are never compared
+directly.
+- **embed**: `1 - cos(projector(f_s), f_t)`; the projector `Linear(D_s, 2048)` is training-only (not in `encode`, not in `params deploy`).
+- **relation**: both batches are turned into N x N cosine-similarity matrices (diagonal dropped); these are compared row-wise (KL with temperature or
+  MSE). The matrix size is the batch size, not the feature size, so the dimensions are irrelevant.
+- **logit**: the student's own classifier (575 outputs) against the teacher logits (575): independent of D_s.
+- **id / triplet**: hard labels on the student's logits / feature.
+Tested explicitly with D_s = 128 / 256 against a 2048-d teacher (`distill/tests/test_embed_dim.py`).
+
+Approximate sizes at 256x128 input (computed from the configs, no pretrained download):
+
+| backbone | embed_dim | backbone width | params deploy | params total (with heads) |
+|---|---|---|---|---|
+| osnet_x0_25 | 128 only | 128 | 0.135 M | 0.47 M |
+| osnet_x0_5 | 128 / 256 | 256 | 0.53 M / 0.50 M | 0.87 M / 1.17 M |
+| mobilenetv3_large_100 | 128 / 256 | 960 | 4.33 M / 4.45 M | 4.66 M / 5.12 M |
+| efficientnet_b0 | 128 / 256 | 1280 | 4.17 M / 4.34 M | 4.51 M / 5.01 M |
+| resnet18 | 128 / 256 | 512 | 11.24 M / 11.31 M | 11.58 M / 11.98 M |
+
+(ResNet-18 is above the 5M budget of PLAN.md 3.2; it is a reference point.)
+
+## 3. Preprocessing path (identical in training, evaluation and the encoder)
+
+1. Crop (BGR in the encoder, RGB file in training) -> PIL **bicubic stretch** resize to the teacher size 256x256 (`encoders.fastreid.to_batch`,
+   `distill.data.build_transform`), float32 0..255, RGB.
+2. Training only: flip, Pad(10) + RandomCrop, random erasing (FastReID's), applied once at 256x256; the teacher and the student see the same tensor.
+3. `Student.encode`: `(x - mean) / std` (ImageNet), then `F.interpolate(bicubic, antialias)` to `student_input` (default 256x128; skipped when equal), backbone,
+   GAP, embedding layer, BN neck. The teacher normalises inside its own model.
+
+`distill.eval_veri`, the in-training evaluation and `encoders.student` all use steps 1 and 3, so a number from `eval_veri` is the number the encoder gives.
+The PIL resize to 256x256 is never part of an exported ONNX graph; the resize to `student_input` is (`--input teacher`) or is the caller's job (`--input student`).
+
+## 4. Config keys (`configs/distill/base.yaml`, every key has a default)
+
+A config names `base: base.yaml` and overrides single keys (dicts merged, lists replaced). The experiment id is the file name without `.yaml`
+(`osnet_x0_5_e128.yaml` -> `experiments/osnet_x0_5_e128/`). Unknown keys, wrong types and bad values stop the run with a message.
+`--set a.b=value` overrides a key on the command line (the value is read as YAML; `1e-5` is a float; `null` is allowed where the table says so,
+e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT`, `REID_WEIGHTS`, `REID_REPO`, `REID_DEVICE`.
+
+| key | default | meaning |
+|---|---|---|
+| `id`, `device`, `seed`, `deterministic` | file name, cpu, 0, false | run id, `cpu` / `cuda` / `cuda:N`, seed, torch deterministic algorithms |
+| `data.root` | env `VERI_ROOT` | VeRi-776 folder |
+| `data.num_workers` | 4 | DataLoader workers |
+| `data.exclude_pids` | `[]` | raw pids dropped from TRAIN before the relabel (section 6) |
+| `data.aug.flip_prob / pad / erase_prob / color_jitter` | 0.5 / 10 / 0.5 / null | teacher-size augmentation, 0 = off |
+| `teacher.weights`, `teacher.repo` | env `REID_WEIGHTS`, `REID_REPO` | teacher checkpoint and fast-reid clone |
+| `teacher.sanity_images`, `teacher.sanity_min_acc` | 256, 0.5 | label-map guard: teacher top-1 on that many train images must reach the minimum, else abort (0 = skip) |
+| `student.backbone`, `student.source` | osnet_x0_25, auto | torchreid `osnet_*`, timm name or torchvision name; `auto` = osnet -> torchreid else timm |
+| `student.pretrained` | true | ImageNet weights (downloads) |
+| `student.student_input` | [256, 128] | [H, W] the backbone sees |
+| `student.embed_dim` | null | size of the deployed feature, 1..256; null = backbone width |
+| `student.allow_large_embed` | false | lifts the 256 cap |
+| `student.cls_scale` | 64 | 0 = linear classifier, s > 0 (int or float) = `s * cos(feat, W)` (like the teacher's logits) |
+| `loss.weights` | embed 1, relation 1, logit 0.5, id 0.5, triplet 0.5 | per term, 0 = off |
+| `loss.embed_kind`, `relation_kind` | cosine, kl | `cosine` / `l2`, `kl` / `mse` |
+| `loss.relation_temp`, `logit_temp` | 0.1, 4.0 | temperatures |
+| `loss.label_smoothing`, `loss.smoothing` | 0.1, fastreid | `fastreid`: eps/(C-1) on every non-target class (the teacher's training); `torch`: eps/C on all |
+| `loss.triplet_margin / soft / norm` | 0.3 / false / true | batch-hard triplet on L2-normalised features |
+| `train.p`, `train.k` | 16, 4 | identities per batch, images per identity |
+| `train.epochs`, `train.batches_per_epoch` | 120, null | null = images // (p*k) |
+| `train.optimizer`, `lr`, `momentum`, `nesterov`, `weight_decay` | sgd, 0.05, 0.9, true, 5e-4 | `sgd` / `adamw`; no weight decay on biases and BN |
+| `train.warmup_epochs` (int or float), `warmup_start_factor`, `min_lr` | 5, 0.01, 1e-5 | linear warmup then cosine, per iteration |
+| `train.grad_clip`, `amp`, `teacher_amp` | 0, true, false | AMP is used on cuda only |
+| `eval.every`, `batch`, `workers`, `flip_test`, `teacher_reference` | 5, 128, 4, false, false | VeRi evaluation period (last epoch always), teacher evaluated once at start |
+| `output.dir`, `log_md`, `tensorboard`, `overwrite` | experiments, experiments/LOG.md, false, false | artifact folder, log line, TensorBoard, replace an existing folder |
+
+## 5. Losses (`distill/losses.py`)
+
+`embed` 1 - cos(projector(f_s), f_t); `relation` row-wise KL(softmax(S_t / T) || softmax(S_s / T)) of batch cosine-similarity matrices (or MSE);
+`logit` T^2 KL(softmax(t / T) || softmax(s / T)), teacher logits = 64 * cos(teacher feature, classifier rows) (the CircleSoftmax similarity without its training margin);
+`id` label-smoothed cross entropy; `triplet` batch-hard on the P x K batch. All terms are computed in float32 (fp16 autocast cannot underflow the
+distance clamp of the triplet loss). The default weights are **untuned starting points**.
+
+## 6. Label alignment (do this first on the server)
+
+Train labels follow FastReID exactly: the pids are renamed `veri_<pid>` and sorted as **strings** (so `veri_10 < veri_100 < veri_2`), and the teacher's
+575 classifier rows follow that order. The released teacher has 575 rows but the official VeRi-776 `image_train` has **576** identities (the
+FastReID authors' copy lacked one; identity 0389 is suspected, not confirmed). With 576 ids every label after the missing one is shifted by one.
+- `train.py` stops with both counts, the shell check `ls <root>/image_train | cut -d_ -f1 | sort -u | wc -l` and the `exclude_pids` hint.
+- `python -m distill.check_labels --data-root <VeRi>` runs the teacher on train images, finds the offset and prints the pid to put in
+  `data.exclude_pids: [<pid>]`; it exits 1 when the teacher's accuracy is below 0.5. Re-run it with `--exclude-pids <pid>` to confirm (accuracy near 1).
+- `train.py` additionally keeps the teacher top-1 guard (`teacher.sanity_min_acc`).
+
+## 7. Artifacts
+
+`experiments/<id>/`: `config.yaml` (resolved), `log.jsonl` (one json per epoch), `best.pth` (best VeRi mAP; the last epoch when eval is off), `last.pth`
+(+ optimizer and scaler, for `--resume`), `metrics.json` (id, student config, `embed_dim`, `feat_dim`, params total / deploy, input size, best result,
+teacher reference), `tb/` (optional). One line per finished run is appended to `experiments/LOG.md`. An existing non-empty `experiments/<id>` is refused
+unless `--resume` or `output.overwrite=true` (with `overwrite`, the old artifacts are removed only after the label-count and teacher-sanity checks passed).
+`--resume` continues at the exact epoch and learning rate (the LR is a function of the iteration) and restores the teacher reference result; it refuses a config
+whose `data`, `student`, `loss` or `train` section differs from the run's `config.yaml` (it lists the keys; `data.num_workers` is ignored) unless
+`--force-resume`, in which case the new config is saved as `config.resume_<n>.yaml` and `config.yaml` stays as it was. The
+checkpoint holds `student_config` (with `embed_dim`; older checkpoints without it still load), `state_dict`, `epoch`, `metrics`, plain Python types only.
+
+## 8. Server commands
+
+```bash
+source venv310/bin/activate                      # CUDA environment, requirements-models-cuda.txt
+export VERI_ROOT=/data/VeRi                      # image_train / image_query / image_test
+bash scripts/download_fastreid_veri.sh           # teacher checkpoint + fast-reid clone (if not yet there)
+# the teacher tools (check_labels, eval_veri --model teacher) read these; train_distill.sh sets them itself
+export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda
+
+# 1. label alignment (section 6); put the pid it prints into data.exclude_pids of the configs (or --set data.exclude_pids=[389])
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda
+
+# 2. teacher reference on VeRi: should reproduce the FastReID zoo numbers; it is the 2048-d row of the table
+python -m distill.eval_veri --model teacher --data-root $VERI_ROOT --device cuda --out experiments/teacher_reference.json
+
+# 3. train the 128-d and 256-d students (one folder each)
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e256.yaml
+#    the other families: resnet18_e128/_e256, mobilenetv3_e128/_e256, efficientnet_b0_e128/_e256, osnet_x0_25_e128 (x0.25 is only 128 wide)
+#    shorter test run: --set train.epochs=2 --set eval.every=1 ; resume: add --resume
+
+# 4. evaluation (also done inside training) and the comparison table
+python -m distill.eval_veri --model student --checkpoint experiments/osnet_x0_5_e128/best.pth --data-root $VERI_ROOT --device cuda --flip-test
+python -m distill.compare --experiments experiments --md experiments/compare.md
+
+# 5. the student in the full evaluation (problem_extractor) -- see .claude/skills/full-eval-run
+REID_WEIGHTS=$PWD/experiments/osnet_x0_5_e128/best.pth REID_DEVICE=cuda \
+  python -m problem_extractor.full_eval --config <yaml> --encoder encoders.student:encode --model-name osnet_x0_5_e128 \
+  --work <work> --device cuda --batch 64
+```
+`python -m distill.export experiments/<id>/best.pth [--onnx out.onnx]` prints config, size and feature dimension and optionally writes an ONNX graph of `Student.encode`.
+
+## 9. Smoke test of the real CLI with the real teacher (CPU, no VeRi)
+
+A fake tree with exactly 575 train identities (the teacher's class count) lets `distill.train` run end to end with the real teacher checkpoint. The
+label-count check is **not** bypassed; only the teacher accuracy guard is switched off, because random images are not recognised by the teacher:
+
+```bash
+.venv-models/bin/python -m distill.tests.helpers --fake-veri /tmp/fake_veri --pids 575 --per-cam 1
+VERI_ROOT=/tmp/fake_veri PY=.venv-models/bin/python bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml \
+  --set student.pretrained=false --set student.student_input=[64,32] --set train.epochs=1 --set train.warmup_epochs=0 \
+  --set train.batches_per_epoch=2 --set train.p=4 --set train.k=2 --set teacher.sanity_min_acc=0 --set eval.every=1 \
+  --set eval.workers=0 --set data.num_workers=0 --set output.dir=/tmp/fake_exp --set output.log_md=null
+```
+About 10 s on CPU. Without `--pids` the tree has the 6 identities of the unit tests and the count check stops the run.
+
+## 10. What is verified where
+
+Verified here (CPU, `.venv-models`): the unit tests of `distill/tests` (data parsing and relabel, P x K sampler, every loss incl. hand-computed values and fp16 / bf16
+inputs, student shapes for embed_dim 128 / 256, config validation, a 2-epoch smoke train with a stub teacher on a synthetic VeRi tree for OSNet and ResNet-18,
+resume, sanity guard, two students with different embed_dim side by side, `distill.compare`, checkpoint -> `encoders.student`), one batch with the real
+teacher checkpoint (575 classes) and the teacher wrapper against `build_reference`.
+
+Only on the server: real VeRi-776 numbers (teacher reference, student mAP), the 575 / 576 identity question, GPU speed and AMP, ImageNet-pretrained downloads,
+ONNX export (the `onnx` package is not installed here: the export is untested), and everything about the quality of the default loss weights, learning rates and
+schedule, which are **untuned**.

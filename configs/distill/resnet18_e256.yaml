@@ -1,0 +1,4 @@
+# ResNet-18 student (timm), embedding 256-d (Linear 512 -> 256); 11M backbone parameters: above the 5M budget of docs/PLAN.md 3.2, a reference point.
+base: base.yaml
+student: {backbone: resnet18, student_input: [256, 128], embed_dim: 256}
+train: {epochs: 100, lr: 0.05}

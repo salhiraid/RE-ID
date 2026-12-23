@@ -1,0 +1,76 @@
+# Defaults for every distillation run (python -m distill.train --config configs/distill/<id>.yaml).
+# A config names `base: base.yaml` (path relative to the config file) and overrides single keys; dicts are merged, lists replaced.
+# Unknown keys, wrong types and out-of-range values stop the run with a message (see docs/DISTILLATION.md for every key).
+# All numbers below are UNTUNED starting points (loss weights, lr, schedule); the first server runs are meant to tune them.
+id: null                    # experiment id = folder experiments/<id>; default = the config file name without .yaml
+device: null                # cpu | cuda | cuda:N; default: --device, then REID_DEVICE, then cpu
+seed: 0
+deterministic: false        # true: torch deterministic algorithms (slower)
+
+data:
+  root: null                # VeRi-776 folder with image_train / image_query / image_test; default: env VERI_ROOT
+  num_workers: 4
+  exclude_pids: []          # raw pids dropped from TRAIN before the relabel (the released teacher has 575 classes, the official
+                            # VeRi-776 train has 576 ids: find the extra one with `python -m distill.check_labels`)
+  aug:                      # teacher-size (256x256) augmentation, FastReID's; 0 switches a step off
+    flip_prob: 0.5
+    pad: 10                 # Pad(pad) + RandomCrop
+    erase_prob: 0.5         # RandomErasing
+    color_jitter: null      # or {prob: 0.5, brightness: 0.15, contrast: 0.15, saturation: 0.1, hue: 0.1}
+
+teacher:
+  weights: null             # FastReID SBS R50-ibn VeRi checkpoint; default: env REID_WEIGHTS
+  repo: null                # fast-reid clone; default: env REID_REPO
+  sanity_images: 256        # train images used by the label-map guard at start
+  sanity_min_acc: 0.5       # abort if the teacher's top-1 on them is lower (0 = skip the guard)
+
+student:                    # see distill/models.py; num_classes and teacher_dim come from the dataset and the teacher
+  backbone: osnet_x0_25     # torchreid osnet_*, or a timm name (resnet18, mobilenetv3_large_100, efficientnet_b0)
+  source: auto              # auto | torchreid | timm | torchvision
+  pretrained: true          # ImageNet weights (downloads); the tests switch it off
+  student_input: [256, 128] # [H, W] the backbone sees (bicubic antialias resize of the 256x256 teacher view)
+  embed_dim: null           # size of the deployed feature, 1..256: GAP -> Linear(C, embed_dim) -> BN neck. null = the backbone width C
+  allow_large_embed: false  # true lifts the 256 cap on embed_dim
+  cls_scale: 64             # 0 = linear classifier, s > 0 = s * cos(feat, W) like the teacher's logits
+
+loss:                       # distill/losses.py; weight 0 = term off
+  weights: {embed: 1.0, relation: 1.0, logit: 0.5, id: 0.5, triplet: 0.5}
+  embed_kind: cosine        # cosine | l2
+  relation_kind: kl         # kl | mse
+  relation_temp: 0.1
+  logit_temp: 4.0
+  label_smoothing: 0.1
+  smoothing: fastreid       # fastreid (eps/(C-1) on every non-target class, as the teacher's training) | torch (eps/C on all)
+  triplet_margin: 0.3
+  triplet_soft: false
+  triplet_norm: true
+
+train:
+  p: 16                     # identities per batch
+  k: 4                      # images per identity (batch = p * k = 64)
+  epochs: 120
+  batches_per_epoch: null   # default: images // (p * k), about one pass
+  optimizer: sgd            # sgd | adamw
+  lr: 0.05
+  momentum: 0.9             # sgd
+  nesterov: true            # sgd
+  weight_decay: 5.0e-4      # not applied to biases and BN
+  warmup_epochs: 5          # linear warmup from lr * warmup_start_factor, then cosine to min_lr, per iteration
+  warmup_start_factor: 0.01
+  min_lr: 1.0e-5
+  grad_clip: 0.0            # max grad norm, 0 = off
+  amp: true                 # autocast + GradScaler on cuda only (cpu is always fp32)
+  teacher_amp: false        # also run the teacher in autocast (faster, not bit-identical to the reference)
+
+eval:
+  every: 5                  # epochs between VeRi query/test evaluations (the last epoch is always evaluated); 0 = never
+  batch: 128
+  workers: 4
+  flip_test: false
+  teacher_reference: false  # also evaluate the teacher once at the start (written to metrics.json)
+
+output:
+  dir: experiments          # artifacts go to <dir>/<id>/
+  log_md: experiments/LOG.md  # one line appended when the run finishes; null = skip
+  tensorboard: false
+  overwrite: false          # true: replace the artifacts of an existing <dir>/<id> (never deletes other files)

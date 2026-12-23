@@ -324,5 +324,44 @@ class FastReidStrictLoadTests(unittest.TestCase):
         self.assertTrue(np.allclose(batch[0, 2], 255.0) and np.allclose(batch[0, :2], 0.0))
 
 
+class StudentEncoderTests(unittest.TestCase):
+    """encoders.student on distilled checkpoints with a 128-d and a 256-d embedding (random weights, nothing downloaded)."""
+
+    def _checkpoint(self, td, embed_dim, backbone="osnet_x0_5"):
+        from distill.models import build_student, save_student
+
+        m = build_student({"backbone": backbone, "student_input": [64, 32], "num_classes": 5, "teacher_dim": 16, "embed_dim": embed_dim})
+        m.train()(torch.rand(4, 3, 64, 32) * 255)  # BN statistics away from their init
+        path = Path(td) / f"e{embed_dim}.pth"
+        save_student(path, m, epoch=1)
+        return path, m.eval()
+
+    def test_embedding_dim_comes_from_the_checkpoint(self):
+        from encoders import student
+
+        crops = [np.random.default_rng(i).integers(0, 255, size=(60 + i, 40, 3), dtype=np.uint8) for i in range(3)]
+        with tempfile.TemporaryDirectory() as td:
+            for dim, backbone in ((128, "osnet_x0_5"), (256, "osnet_x0_5"), (128, "resnet18")):
+                path, model = self._checkpoint(td, dim, backbone)
+                with _clean_env(), mock.patch.dict(os.environ, {"REID_WEIGHTS": str(path), "REID_DEVICE": "cpu"}):
+                    common._CACHE.clear()
+                    self.assertEqual(student.encode([]).shape, (0, dim))  # known before any crop was encoded
+                    self.assertEqual(student.EMBEDDING_DIM, dim)
+                    out = student.encode(crops)
+                    self.assertEqual((out.shape, out.dtype), ((3, dim), np.float32))
+                    with torch.no_grad():
+                        expected = model.encode(torch.from_numpy(fastreid.to_batch(crops))).numpy()
+                    np.testing.assert_allclose(out, expected, atol=1e-5)
+        common._CACHE.clear()
+
+    def test_weights_are_required(self):
+        from encoders import student
+
+        with _clean_env():
+            with self.assertRaises(RuntimeError) as ctx:
+                student.encode([np.zeros((50, 50, 3), np.uint8)])
+            self.assertIn("REID_WEIGHTS", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

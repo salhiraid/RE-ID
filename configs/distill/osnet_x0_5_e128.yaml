@@ -1,0 +1,3 @@
+# OSNet x0.5 student, embedding 128-d (Linear 256 -> 128 before the BN neck); 256x128 input; teacher 2048-d.
+base: base.yaml
+student: {backbone: osnet_x0_5, student_input: [256, 128], embed_dim: 128}

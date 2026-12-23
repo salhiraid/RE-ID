@@ -8,3 +8,5 @@ reid_eval_kit/**/__pycache__/
 external/
 models/*.pth
 .venv-models/
+experiments/*/*.pth
+experiments/*/tb/
