@@ -63,6 +63,9 @@ def build_teacher_cli(device: str = "cpu") -> Teacher:
     try:
         return build_teacher(device=device)
     except (RuntimeError, FileNotFoundError) as exc:
+        if "out of memory" in str(exc).lower():  # a busy GPU is not a missing environment variable
+            raise SystemExit(f"cannot build the teacher: {exc}\nThe GPU is full. Look at `nvidia-smi`, pick a free one with "
+                             "CUDA_VISIBLE_DEVICES=<n> (spelled exactly like that) and use --device cuda, or run with --device cpu.") from exc
         raise SystemExit(f"cannot build the teacher: {exc}\nSet the teacher environment, e.g.\n  export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth "
                          "REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda\n(scripts/download_fastreid_veri.sh fetches both).") from exc
 

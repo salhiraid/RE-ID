@@ -173,6 +173,20 @@ class TeacherEnvMessageTests(unittest.TestCase):
             self.assertIn("/nonexistent.pth", str(ctx.exception))
 
 
+class TeacherCliOutOfMemoryTest(unittest.TestCase):
+    def test_oom_message_points_at_the_gpu_not_the_environment(self):
+        from unittest import mock
+
+        from distill import teacher as T
+
+        with mock.patch.object(T, "build_teacher", side_effect=RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB")), \
+                self.assertRaises(SystemExit) as ctx:
+            T.build_teacher_cli("cuda")
+        msg = str(ctx.exception)
+        self.assertIn("CUDA_VISIBLE_DEVICES", msg)
+        self.assertNotIn("REID_WEIGHTS", msg)
+
+
 class StubTeacherIdSanityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
