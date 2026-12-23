@@ -70,9 +70,10 @@ def class_table(pids, preds, top_logits, logits=None) -> list[dict]:
     return table
 
 
-def build_map(table: list[dict], n_rows: int, exclude=()) -> tuple[dict | None, list[str]]:
+def build_map(table: list[dict], n_rows: int, exclude=(), force_extra: int | None = None) -> tuple[dict | None, list[str]]:
     """Per-class modal rows -> label map {"pid_to_row", "excluded_pids"}. Resolves ONE collision (two pids on one row: the pid with the lower
-    mean logit at that row is the EXTRA pid the teacher never saw); anything else is not guessed. -> (map or None, explanation lines)."""
+    mean logit at that row is the EXTRA pid the teacher never saw; `force_extra` makes that colliding pid the extra one instead); anything else is not
+    guessed. A margin below 1.0 logit gets a WARNING (the two pids look the same to the teacher). -> (map or None, explanation lines)."""
     by_row = defaultdict(list)
     for t in table:
         by_row[t["modal_row"]].append(t)
@@ -93,10 +94,24 @@ def build_map(table: list[dict], n_rows: int, exclude=()) -> tuple[dict | None, 
     if problems:
         return None, lines + ["NOT writing a map, nothing is guessed: " + "; ".join(problems) + ". Unmapped rows: " + str(unmapped[:20])]
     excluded = []
+    if force_extra is not None and not any(t["pid"] == force_extra for ts in collisions.values() for t in ts):
+        colliding = sorted(t["pid"] for ts in collisions.values() for t in ts)
+        return None, lines + [f"--force-extra-pid {force_extra} is not one of the colliding pids {colliding}: NOT writing a map"]
     for r, (a, b) in ((r, sorted(ts, key=lambda t: -t["mean_row_logit"])) for r, ts in collisions.items()):
+        margin = a["mean_row_logit"] - b["mean_row_logit"]
+        if force_extra is not None:
+            a, b = (b, a) if a["pid"] == force_extra else (a, b)
         excluded.append(b["pid"])
-        lines.append(f"  decision at row {r}: keep pid {a['pid']} (mean logit {a['mean_row_logit']:.1f}), EXTRA pid {b['pid']} (mean logit {b['mean_row_logit']:.1f}, "
-                     f"margin {a['mean_row_logit'] - b['mean_row_logit']:.1f}): not in the teacher's training set, dropped from train")
+        if force_extra is not None:
+            lines.append(f"  decision at row {r}: FORCED by --force-extra-pid: keep pid {a['pid']} (mean logit {a['mean_row_logit']:.1f}), EXTRA pid {b['pid']} "
+                         f"(mean logit {b['mean_row_logit']:.1f}); the automatic choice (margin {margin:.1f}) is overridden")
+        else:
+            lines.append(f"  decision at row {r}: keep pid {a['pid']} (mean logit {a['mean_row_logit']:.1f}), EXTRA pid {b['pid']} (mean logit {b['mean_row_logit']:.1f}, "
+                         f"margin {margin:.1f}): not in the teacher's training set, dropped from train")
+            if margin < 1.0:
+                lines.append(f"  WARNING: margin {margin:.2f} < 1.0: the decision between pid {a['pid']} and pid {b['pid']} is NOT reliable (both look the same to the teacher). "
+                             f"If you know pid {a['pid']} is the one missing from the teacher's training set, swap with: --write-map ... --force-extra-pid {a['pid']} "
+                             f"(makes pid {a['pid']} the extra one, pid {b['pid']} keeps the row)")
     ex = set(excluded)
     return {"pid_to_row": {str(t["pid"]): t["modal_row"] for t in table if t["pid"] not in ex}, "excluded_pids": sorted(ex) + [int(p) for p in exclude],
             "n_rows": n_rows, "mean_purity": mean_purity}, lines
@@ -153,7 +168,7 @@ def run(teacher, ds: VeRiDataset, n: int = 2000, batch: int = 32, device: str = 
         top += v.cpu().tolist()
     pids_by_label = {l: p for p, l in ds.pid_map.items()}
     res = analyse(labels, preds, top, pids_by_label)
-    res.update(num_images=len(idx), num_classes_ours=ds.num_classes, num_classes_teacher=teacher.num_classes, label_order=ds.label_order)
+    res.update(label_map_mode=ds.label_map is not None, num_images=len(idx), num_classes_ours=ds.num_classes, num_classes_teacher=teacher.num_classes, label_order=ds.label_order)
     table = res["table"] = class_table(pids, preds, top, np.concatenate(all_logits))
     rows = [t["modal_row"] for t in table]
     res["purity"] = {"mean": float(np.mean([t["purity"] for t in table])), "ge_half": sum(t["purity"] >= 0.5 for t in table),
@@ -198,6 +213,10 @@ def report(res: dict) -> str:
              f"classes mapping to themselves (row == label): {res['identity']}/{res['classes']}",
              f"offset (row - label) histogram{top}: {hist}",
              f"teacher ID top-1 accuracy: {res['accuracy']:.3f}"]
+    if res.get("label_map_mode"):  # labels are already teacher rows: the order hypotheses do not apply
+        verdict = "confirmed" if res["accuracy"] >= 0.9 else "NOT confirmed"
+        lines.append(f"label map {verdict}: accuracy {res['accuracy']:.3f}, {res['classes']} classes, " + ("injective" if res["purity"]["injective"] else "NOT injective (two classes share a row)"))
+        return "\n".join(lines)
     if "purity" in res:
         lines += hypothesis_lines(res)
     sh = res["shift"]
@@ -220,6 +239,7 @@ def main(argv=None, teacher=None) -> int:
     ap.add_argument("--exclude-pids", type=int, nargs="*", default=[], help="check a candidate exclusion")
     ap.add_argument("--label-order", choices=("string", "numeric"), default="string", help="check a candidate class order (data.label_order)")
     ap.add_argument("--write-map", metavar="PATH", help="write label_map.json (pid -> teacher row, extra pids) built from the teacher's modal rows; use --n 6000")
+    ap.add_argument("--force-extra-pid", type=int, help="with --write-map: when two pids share a row, make THIS pid the extra one (overrides the mean-logit decision)")
     ap.add_argument("--label-map", metavar="PATH", help="confirm a label_map.json: labels = its rows, excluded pids dropped (accuracy ~1.0, exit 0)")
     ap.add_argument("--dump", help="write the per-class table (pid, modal row, purity, ...) and the hypotheses to this json")
     args = ap.parse_args(argv)
@@ -234,7 +254,7 @@ def main(argv=None, teacher=None) -> int:
     print(report(res))
     code = 0 if res["accuracy"] >= 0.5 else 1
     if args.write_map:
-        lm, lines = build_map(res["table"], teacher.num_classes, args.exclude_pids)
+        lm, lines = build_map(res["table"], teacher.num_classes, args.exclude_pids, args.force_extra_pid)
         print("\n".join(lines))
         if lm is None:
             code = 1

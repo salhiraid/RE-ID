@@ -44,7 +44,7 @@ python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --w
 python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --label-map experiments/label_map.json      # accuracy ~1.0, exit 0
 bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml --set data.label_map=experiments/label_map.json
 ```
-Label modes: `data.label_order` string (default) / numeric, or `data.label_map` (overrides both and `data.exclude_pids`). `distill.train` aborts with a clear message on a class-count
+A margin < 1.0 at the collision prints a WARNING; add `--force-extra-pid <pid>` to `--write-map` to make the other colliding pid the extra one. Label modes: `data.label_order` string (default) / numeric, or `data.label_map` (overrides both and `data.exclude_pids`). `distill.train` aborts with a clear message on a class-count
 mismatch and on a failed teacher top-1 guard. Details: `docs/DISTILLATION.md` section 6.
 
 ## 2. Teacher reference (the 2048-d row of the table)

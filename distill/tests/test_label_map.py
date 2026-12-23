@@ -111,6 +111,9 @@ class LabelMapTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("top-1 accuracy: 1.000", out)
         self.assertIn("classes: ours 24, teacher 24", out)
+        self.assertIn("label map confirmed: accuracy 1.000, 24 classes, injective", out)
+        for misleading in ("hypotheses", "USABLE", "--write-map", "BEST HYPOTHESIS", "exclude_pids"):  # order tests do not apply to labels that are rows already
+            self.assertNotIn(misleading, out)
 
     def test_build_map_does_not_guess(self):
         def row(pid, r, purity=1.0, logit=10.0):
@@ -132,6 +135,42 @@ class LabelMapTests(unittest.TestCase):
         m, lines = check_labels.build_map([row(7, 0, logit=50.0), row(9, 0, logit=20.0), row(8, 1)], 2)
         self.assertEqual(m["excluded_pids"], [9])
         self.assertIn("margin 30.0", "\n".join(lines))
+
+    def test_low_margin_warns_and_force_extra_pid_swaps(self):
+        def row(pid, r, logit):
+            return {"pid": pid, "modal_row": r, "purity": 1.0, "mean_row_logit": logit}
+
+        table = [row(7, 0, 50.0), row(9, 0, 49.7), row(8, 1, 40.0)]
+        m, lines = check_labels.build_map(table, 2)
+        text = "\n".join(lines)
+        self.assertEqual(m["excluded_pids"], [9])
+        self.assertIn("WARNING", text)
+        self.assertIn("NOT reliable", text)
+        self.assertIn("pid 7 and pid 9", text)
+        self.assertIn("--force-extra-pid 7", text)
+        m, lines = check_labels.build_map(table, 2, force_extra=7)
+        self.assertEqual((m["excluded_pids"], m["pid_to_row"]), ([7], {"9": 0, "8": 1}))
+        self.assertIn("FORCED", "\n".join(lines))
+        self.assertNotIn("WARNING", "\n".join(lines))
+        m, _ = check_labels.build_map(table, 2, force_extra=9)  # forcing the one that is extra anyway
+        self.assertEqual(m["excluded_pids"], [9])
+        m, lines = check_labels.build_map(table, 2, force_extra=8)  # not a colliding pid
+        self.assertIsNone(m)
+        self.assertIn("not one of the colliding pids [7, 9]", lines[-1])
+        _, lines = check_labels.build_map([row(7, 0, 50.0), row(9, 0, 20.0), row(8, 1, 40.0)], 2)
+        self.assertNotIn("WARNING", "\n".join(lines))  # a clear margin: no warning
+
+    def test_force_extra_pid_on_the_cli(self):
+        code, out = self._labels("--write-map", str(self.map_path), "--force-extra-pid", "7")
+        self.assertEqual(code, 0, out)
+        self.assertIn("FORCED", out)
+        lm = json.loads(self.map_path.read_text())
+        self.assertEqual(lm["excluded_pids"], [7])
+        self.assertEqual(lm["pid_to_row"][str(EXTRA)], int(PERM[6]))  # the extra pid now owns pid 7's row
+        self.assertNotIn("7", lm["pid_to_row"])
+        code, out = self._labels("--write-map", str(self.map_path), "--force-extra-pid", "3")
+        self.assertEqual(code, 1)
+        self.assertIn("not one of the colliding pids", out)
 
     def test_dataset_with_the_map(self):
         self._write_map()

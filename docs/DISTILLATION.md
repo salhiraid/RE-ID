@@ -132,9 +132,10 @@ ID / triplet losses (on our own labels and our own student classifier) do not us
 **Label map (permuted rows).** When no string / numeric hypothesis reaches 50% but the mean purity is >= 0.9, the classifier is usable and the pid -> row map is read straight
 from the teacher: `python -m distill.check_labels --data-root <VeRi> --device cuda --n 6000 --write-map experiments/label_map.json`. Each pid gets its modal row. With 576 pids and 575
 rows exactly one row is shared by two pids: the pid with the higher mean teacher logit at that row is kept, the other is the EXTRA pid (not in the teacher's training set); both are
-printed with the margin. Nothing is guessed otherwise (mean purity < 0.9, more than one collision, unmapped rows: no map is written, exit 1, all collisions listed). The file
+printed with the margin; a margin below 1.0 logit prints a WARNING (the two pids look the same to the teacher) with the recipe `--force-extra-pid <pid>`, which makes that
+colliding pid the extra one instead. Nothing is guessed otherwise (mean purity < 0.9, more than one collision, unmapped rows: no map is written, exit 1, all collisions listed). The file
 `label_map.json` holds `pid_to_row`, `excluded_pids`, `n_rows` (575), `n` (images used), `mean_purity` and `teacher_weights_sha256`. Confirm it with
-`python -m distill.check_labels --data-root <VeRi> --device cuda --label-map experiments/label_map.json` (accuracy ~1.0, exit 0); `python -m distill.check_data --label-map ...` previews
+`python -m distill.check_labels --data-root <VeRi> --device cuda --label-map experiments/label_map.json` (accuracy ~1.0, exit 0; it prints `label map confirmed: accuracy ..., N classes, injective` and skips the order hypotheses); `python -m distill.check_data --label-map ...` previews
 it. Train with `--set data.label_map=experiments/label_map.json`: the labels ARE the teacher rows (0..574, `num_classes` 575), the extra pid's images are dropped from TRAIN only
 (they stay out of the sampler and the ID loss), `label_order` / `exclude_pids` are ignored, and the run stops with a clear message if the map's rows differ from the teacher's or a
 train pid is neither mapped nor excluded (a map made for another copy). `metrics.json` records the map path, its sha256, the excluded pids and the number of dropped images.
