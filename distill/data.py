@@ -113,11 +113,11 @@ class VeRiDataset(Dataset):
     """split in train | query | test. Items: (img, label, cam0, path). Train label = FastReID class index, else raw pid.
     exclude_pids: raw int pids dropped from the TRAIN split before the relabel (ignored for query / test)."""
 
-    def __init__(self, root, split: str = "train", transform=None, exclude_pids=()):
+    def __init__(self, root, split: str = "train", transform=None, exclude_pids=(), items=None):
         if split not in SPLIT_DIRS:
             raise ValueError(f"split must be one of {sorted(SPLIT_DIRS)}, got {split!r}")
         self.root, self.split, self.transform = Path(root), split, transform
-        items = parse_dir(self.root / SPLIT_DIRS[split])
+        items = list(items) if items is not None else parse_dir(self.root / SPLIT_DIRS[split])  # items: pre-parsed [(path, pid, cam0)] (distill.check_data)
         if split == "train" and exclude_pids:
             drop = {int(p) for p in exclude_pids}
             items = [it for it in items if it[1] not in drop]

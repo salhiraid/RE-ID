@@ -15,7 +15,16 @@ bash scripts/download_fastreid_veri.sh             # teacher checkpoint + fast-r
 export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda
 ```
 
-## 1. Label check (first, once per VeRi copy)
+## 0. Data check (first, once per VeRi copy; no teacher or GPU needed)
+
+```bash
+python -m distill.check_data --data-root $VERI_ROOT --out experiments/check_data      # [--n-decode 200] [--exclude-pids <pid>]
+```
+Expect train 37,778 images / 576 ids, query 1,678 / 200, test 11,579 / 200, 0 queries without a valid gallery match, 0 decode failures; look at
+`samples_train.jpg` (one identity per row) and `samples_eval.jpg` (a query and its matches). Exit code 1 = a real problem (ERROR lines); count differences are only
+WARNINGS (the 576 vs 575 ids one is handled in step 1).
+
+## 1. Label check (once per VeRi copy)
 
 ```bash
 python -m distill.check_labels --data-root $VERI_ROOT --device cuda

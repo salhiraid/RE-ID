@@ -113,6 +113,24 @@ FastReID authors' copy lacked one; identity 0389 is suspected, not confirmed). W
   `data.exclude_pids: [<pid>]`; it exits 1 when the teacher's accuracy is below 0.5. Re-run it with `--exclude-pids <pid>` to confirm (accuracy near 1).
 - `train.py` additionally keeps the teacher top-1 guard (`teacher.sanity_min_acc`).
 
+### Step 0: `python -m distill.check_data`
+
+Run it first. It lists the three folders, parses every file name, compares the counts with the official VeRi-776, checks the query / gallery protocol and decodes
+`--n-decode` (default 200) random images per split through the real dataset with the eval and the train transform. What the numbers should look like on a good copy:
+
+| | images | ids | notes |
+|---|---|---|---|
+| `image_train` | 37,778 | 576 | about 66 images per id, 20 cameras; the teacher expects **575** labels: a WARNING until `data.exclude_pids` is set (section 6) |
+| `image_query` | 1,678 | 200 | ids not in the train ids |
+| `image_test` | 11,579 | 200 | the gallery; ids not in the train ids |
+
+Every query image needs a gallery image of the same id from another camera (the protocol drops same-id-same-camera entries): 0 queries without a valid match is expected,
+otherwise the run ends with an ERROR and lists them. The first / last 5 `pid -> label` pairs must show FastReID's **string** order (`1 -> 0, 10 -> 1, 100 -> 2, ...`).
+Exit code 1 on ERRORS (missing folder, no image, file names that do not match `<pid>_c<cam>...jpg`, unreadable or corrupt images, a query without a valid match);
+count differences, overlapping ids and duplicate file names are WARNINGS only. `--out` also writes `samples_train.jpg` (4 ids x 4 augmented images, one id per row: the
+captions `pid / label / cam` must agree within a row), `samples_eval.jpg` (a query followed by 3 valid gallery matches: same vehicle, other camera), `report.md` and
+`check_data.json`. `--exclude-pids 389` shows the label count after dropping a pid.
+
 ## 7. Artifacts
 
 `experiments/<id>/`: `config.yaml` (resolved), `log.jsonl` (one json per epoch), `best.pth` (best VeRi mAP; the last epoch when eval is off), `last.pth`
@@ -132,6 +150,9 @@ export VERI_ROOT=/data/VeRi                      # image_train / image_query / i
 bash scripts/download_fastreid_veri.sh           # teacher checkpoint + fast-reid clone (if not yet there)
 # the teacher tools (check_labels, eval_veri --model teacher) read these; train_distill.sh sets them itself
 export REID_WEIGHTS=$PWD/models/veri_sbs_R50-ibn.pth REID_REPO=$PWD/external/fast-reid REID_DEVICE=cuda
+
+# 0. does the dataset load? (no teacher, no GPU needed; --out writes sample grids and a report)
+python -m distill.check_data --data-root $VERI_ROOT --out experiments/check_data
 
 # 1. label alignment (section 6); put the pid it prints into data.exclude_pids of the configs (or --set data.exclude_pids=[389])
 python -m distill.check_labels --data-root $VERI_ROOT --device cuda
