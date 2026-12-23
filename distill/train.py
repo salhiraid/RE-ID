@@ -59,7 +59,7 @@ BASE_CONFIG = ROOT / "configs" / "distill" / "base.yaml"
 # ---- config -------------------------------------------------------------------------------------------------------
 
 # type of keys whose default is null (types of the others come from base.yaml)
-NULL_TYPES = {"id": str, "device": str, "data.root": str, "teacher.weights": str, "teacher.repo": str,
+NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "teacher.weights": str, "teacher.repo": str,
               "train.batches_per_epoch": int, "student.embed_dim": int, "data.aug.color_jitter": dict, "output.log_md": str}
 NUMBER = {"train.warmup_epochs", "student.cls_scale"}  # default is an int but fractions are fine
 OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / build_transform
@@ -365,20 +365,31 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         teacher = build_teacher(tc["weights"], tc["repo"], str(device))
     teacher.to(device).eval()
 
-    train_ds = VeRiDataset(root, "train", build_transform({**d["aug"], "size": TEACHER_SIZE}, train=True), exclude_pids=d["exclude_pids"],
-                          label_order=d["label_order"])
+    lm_path = d["label_map"]
+    if lm_path is not None and not Path(lm_path).is_file():
+        die(f"data.label_map {lm_path!r} does not exist (write it with python -m distill.check_labels --data-root <VeRi> --n 6000 --write-map {lm_path})")
+    try:
+        train_ds = VeRiDataset(root, "train", build_transform({**d["aug"], "size": TEACHER_SIZE}, train=True), exclude_pids=d["exclude_pids"],
+                               label_order=d["label_order"], label_map=lm_path)
+    except ValueError as exc:  # e.g. a train pid that is neither mapped nor excluded in the label map
+        die(str(exc))
+    if train_ds.label_map is not None:
+        lm = train_ds.label_map
+        log(f"[labels] label map {lm_path} (sha256 {lm['sha256'][:12]}): labels = teacher rows, {len(lm['excluded_pids'])} excluded pids {lm['excluded_pids']}, "
+            f"{train_ds.dropped_images} train images dropped; data.label_order / exclude_pids ignored")
     try:
         check_label_count(train_ds, teacher.num_classes)  # first: a different count shifts every label after the gap
     except ValueError as exc:
         die(str(exc))
     if tc["sanity_min_acc"] > 0 and tc["sanity_images"] > 0:
         plain = VeRiDataset(root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=d["exclude_pids"],
-                            label_order=d["label_order"])
+                            label_order=d["label_order"], label_map=lm_path)
         acc = id_sanity(teacher, plain, tc["sanity_images"], 32, str(device))
         log(f"[teacher] ID top-1 on {min(tc['sanity_images'], len(plain))} train images: {acc:.3f} (min {tc['sanity_min_acc']})")
         if acc < tc["sanity_min_acc"]:
             raise SystemExit(f"teacher sanity check failed: top-1 {acc:.3f} < {tc['sanity_min_acc']}. The train label map does not match the teacher's "
-                             "classifier (wrong data root, pid relabel, or checkpoint). Set teacher.sanity_min_acc=0 only to skip on purpose.")
+                             "classifier (wrong data root, pid relabel, or checkpoint). Run python -m distill.check_labels --write-map and set data.label_map. "
+                             "Set teacher.sanity_min_acc=0 only to skip on purpose.")
 
     if wipe:
         for name in ARTIFACTS:
@@ -491,6 +502,8 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
     metrics = {"id": cfg["id"], "student": student.student_config, "input_size": student.student_config["student_input"],
                "teacher_input": list(TEACHER_SIZE), "feat_dim": student.feat_dim, "embed_dim": student.feat_dim, "teacher_dim": teacher.feat_dim, "params": params, "epochs_done": done,
                "epochs": t["epochs"], "finished": done >= t["epochs"], "best": best, "teacher_reference": t_ref,
+               "label_map": None if train_ds.label_map is None else {"path": str(lm_path), "sha256": train_ds.label_map["sha256"], "n_rows": train_ds.label_map["n_rows"],
+                                                                      "excluded_pids": train_ds.label_map["excluded_pids"], "dropped_images": train_ds.dropped_images},
                "seconds": round(time.time() - t_start, 1)}
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     if metrics["finished"] and epochs_run > 0 and cfg["output"]["log_md"]:

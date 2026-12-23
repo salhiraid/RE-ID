@@ -74,6 +74,7 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `data.root` | env `VERI_ROOT` | VeRi-776 folder |
 | `data.num_workers` | 4 | DataLoader workers |
 | `data.label_order` | `string` | train class order: `string` (FastReID's `veri_<pid>` string sort) or `numeric` (int pid); must be the order of the teacher's classifier rows (section 6) |
+| `data.label_map` | null | path of a `label_map.json` (section 6): labels = teacher rows, extra pids dropped; overrides `label_order` / `exclude_pids` |
 | `data.exclude_pids` | `[]` | raw pids dropped from TRAIN before the relabel (section 6) |
 | `data.aug.flip_prob / pad / erase_prob / color_jitter` | 0.5 / 10 / 0.5 / null | teacher-size augmentation, 0 = off |
 | `teacher.weights`, `teacher.repo` | env `REID_WEIGHTS`, `REID_REPO` | teacher checkpoint and fast-reid clone |
@@ -106,8 +107,10 @@ distance clamp of the triplet loss). The default weights are **untuned starting 
 
 ## 6. Label alignment (do this first on the server)
 
-The teacher's 575 classifier rows follow *some* order of the train identities, and the dataset labels must use the same one. Two things can differ, and the
-diagnostic finds both from the teacher itself:
+The teacher's 575 classifier rows follow *some* order of the train identities, and the dataset labels must use the same one. There are **three label modes**:
+`string` (default), `numeric` (`data.label_order`) and a **label map** (`data.label_map`, section below), which is what the released checkpoint needs: on the real
+VeRi the diagnostic found every class recognised perfectly (purity 1.0) but its rows follow a *permuted* order that is neither string nor numeric. Two things can differ,
+and the diagnostic finds both from the teacher itself:
 - **Class order** (`data.label_order`): `string` (default) is what the pinned FastReID code does: pids renamed `veri_<pid>` and sorted as **strings**
   (`veri_10 < veri_100 < veri_2`). `numeric` sorts by the integer pid (2, 5, 7, 10, 33, 100), which an older FastReID with plain int pids would give. The two orders
   differ for almost every class, so a wrong choice gives a teacher top-1 at chance (about 1/575) and offsets scattered over hundreds of values.
@@ -126,6 +129,21 @@ diagnostic finds both from the teacher itself:
 If nothing matches: check the features with `python -m distill.eval_veri --model teacher --data-root <VeRi>` (retrieval mAP / rank-1 are independent of the classifier rows),
 and train without the teacher classifier: `--set loss.weights.logit=0 --set teacher.sanity_min_acc=0`. The embedding and relation distillation and the hard-label
 ID / triplet losses (on our own labels and our own student classifier) do not use the teacher's classifier; only the logit term and the sanity guard do.
+**Label map (permuted rows).** When no string / numeric hypothesis reaches 50% but the mean purity is >= 0.9, the classifier is usable and the pid -> row map is read straight
+from the teacher: `python -m distill.check_labels --data-root <VeRi> --device cuda --n 6000 --write-map experiments/label_map.json`. Each pid gets its modal row. With 576 pids and 575
+rows exactly one row is shared by two pids: the pid with the higher mean teacher logit at that row is kept, the other is the EXTRA pid (not in the teacher's training set); both are
+printed with the margin. Nothing is guessed otherwise (mean purity < 0.9, more than one collision, unmapped rows: no map is written, exit 1, all collisions listed). The file
+`label_map.json` holds `pid_to_row`, `excluded_pids`, `n_rows` (575), `n` (images used), `mean_purity` and `teacher_weights_sha256`. Confirm it with
+`python -m distill.check_labels --data-root <VeRi> --device cuda --label-map experiments/label_map.json` (accuracy ~1.0, exit 0); `python -m distill.check_data --label-map ...` previews
+it. Train with `--set data.label_map=experiments/label_map.json`: the labels ARE the teacher rows (0..574, `num_classes` 575), the extra pid's images are dropped from TRAIN only
+(they stay out of the sampler and the ID loss), `label_order` / `exclude_pids` are ignored, and the run stops with a clear message if the map's rows differ from the teacher's or a
+train pid is neither mapped nor excluded (a map made for another copy). `metrics.json` records the map path, its sha256, the excluded pids and the number of dropped images.
+Server sequence:
+```bash
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --write-map experiments/label_map.json
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --label-map experiments/label_map.json     # accuracy ~1.0
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml --set data.label_map=experiments/label_map.json
+```
 `--dump` writes the full per-class table. `train.py` stops on a class-count mismatch (both counts, the shell id count, the `exclude_pids` / `label_order` hint) and keeps the
 teacher top-1 guard (`teacher.sanity_min_acc`). `check_data --label-order` previews the relabel.
 

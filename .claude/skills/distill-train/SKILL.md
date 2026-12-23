@@ -34,7 +34,17 @@ The teacher has 575 classifier rows, the official VeRi-776 train has 576 ids, an
 missing" for every p. If the best hypothesis explains >= 90% of the classes it prints the flags, e.g. `--set data.label_order=numeric --set 'data.exclude_pids=[389]'` (add them
 to the configs or pass them to `train_distill.sh`) and the confirmation `--label-order numeric --exclude-pids 389`: accuracy ~1.0, exit 0. If it says the classifier does not
 match these identities at all, check the features with `python -m distill.eval_veri --model teacher ...` and train with `--set loss.weights.logit=0 --set teacher.sanity_min_acc=0`
-(only the logit term and the guard use the teacher classifier). `--dump table.json` writes the per-class table. `distill.train` aborts with a clear message on a class-count
+(only the logit term and the guard use the teacher classifier). `--dump table.json` writes the per-class table.
+
+**Permuted rows (what the released checkpoint needs).** If no order matches but every class is recognised (mean purity ~1.0), the message says the classifier is usable with a permuted
+order. Build the exact map from the teacher (the single pid that shares a row with another is the extra one, resolved by the mean logit; more collisions are not guessed), confirm it, and pass it
+to every training run:
+```bash
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --write-map experiments/label_map.json
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --label-map experiments/label_map.json      # accuracy ~1.0, exit 0
+bash scripts/train_distill.sh configs/distill/osnet_x0_5_e128.yaml --set data.label_map=experiments/label_map.json
+```
+Label modes: `data.label_order` string (default) / numeric, or `data.label_map` (overrides both and `data.exclude_pids`). `distill.train` aborts with a clear message on a class-count
 mismatch and on a failed teacher top-1 guard. Details: `docs/DISTILLATION.md` section 6.
 
 ## 2. Teacher reference (the 2048-d row of the table)

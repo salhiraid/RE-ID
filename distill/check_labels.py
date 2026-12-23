@@ -57,15 +57,49 @@ def analyse(labels, preds, top_logits, pids_by_label) -> dict:
     return out
 
 
-def class_table(pids, preds, top_logits) -> list[dict]:
-    """Per train class, sorted by pid: modal teacher row, purity (share of its images with that row), mean top logit, number of images."""
+def class_table(pids, preds, top_logits, logits=None) -> list[dict]:
+    """Per train class, sorted by pid: modal teacher row, purity (share of its images with that row), mean top logit, number of images;
+    with `logits` (images x rows) also mean_row_logit = the class's mean logit AT its modal row (used to resolve two pids sharing a row)."""
     pids, preds, top = np.asarray(pids), np.asarray(preds), np.asarray(top_logits)
     table = []
     for pid in sorted(set(pids.tolist())):
         sel = pids == pid
         row, count = Counter(preds[sel].tolist()).most_common(1)[0]
-        table.append({"pid": int(pid), "modal_row": int(row), "purity": count / int(sel.sum()), "mean_top_logit": float(top[sel].mean()), "images": int(sel.sum())})
+        table.append({"pid": int(pid), "modal_row": int(row), "purity": count / int(sel.sum()), "mean_top_logit": float(top[sel].mean()), "images": int(sel.sum()),
+                      **({} if logits is None else {"mean_row_logit": float(logits[sel, row].mean())})})
     return table
+
+
+def build_map(table: list[dict], n_rows: int, exclude=()) -> tuple[dict | None, list[str]]:
+    """Per-class modal rows -> label map {"pid_to_row", "excluded_pids"}. Resolves ONE collision (two pids on one row: the pid with the lower
+    mean logit at that row is the EXTRA pid the teacher never saw); anything else is not guessed. -> (map or None, explanation lines)."""
+    by_row = defaultdict(list)
+    for t in table:
+        by_row[t["modal_row"]].append(t)
+    pids, mean_purity = len(table), float(np.mean([t["purity"] for t in table]))
+    collisions = {r: ts for r, ts in by_row.items() if len(ts) > 1}
+    unmapped = [r for r in range(n_rows) if r not in by_row]
+    lines = [f"label map: {pids} pids, {n_rows} teacher rows, mean purity {mean_purity:.3f}, {len(by_row)} distinct rows, {len(collisions)} row(s) shared by several pids, "
+             f"{len(unmapped)} teacher row(s) no pid maps to"]
+    for r, ts in sorted(collisions.items()):
+        lines.append(f"  collision at row {r}: " + ", ".join(f"pid {t['pid']} (purity {t['purity']:.2f}, mean logit at the row {t.get('mean_row_logit', float('nan')):.1f})" for t in ts))
+    problems = []
+    if mean_purity < 0.9:
+        problems.append(f"mean purity {mean_purity:.3f} < 0.9: the modal rows are not reliable")
+    if len(collisions) > 1 or any(len(ts) != 2 for ts in collisions.values()):
+        problems.append("more than one collision (or a row shared by 3+ pids)")
+    elif pids - n_rows != len(collisions) or unmapped:
+        problems.append(f"{pids} pids vs {n_rows} rows with {len(collisions)} collision(s) and {len(unmapped)} unmapped row(s) does not add up to a single extra pid")
+    if problems:
+        return None, lines + ["NOT writing a map, nothing is guessed: " + "; ".join(problems) + ". Unmapped rows: " + str(unmapped[:20])]
+    excluded = []
+    for r, (a, b) in ((r, sorted(ts, key=lambda t: -t["mean_row_logit"])) for r, ts in collisions.items()):
+        excluded.append(b["pid"])
+        lines.append(f"  decision at row {r}: keep pid {a['pid']} (mean logit {a['mean_row_logit']:.1f}), EXTRA pid {b['pid']} (mean logit {b['mean_row_logit']:.1f}, "
+                     f"margin {a['mean_row_logit'] - b['mean_row_logit']:.1f}): not in the teacher's training set, dropped from train")
+    ex = set(excluded)
+    return {"pid_to_row": {str(t["pid"]): t["modal_row"] for t in table if t["pid"] not in ex}, "excluded_pids": sorted(ex) + [int(p) for p in exclude],
+            "n_rows": n_rows, "mean_purity": mean_purity}, lines
 
 
 def hypotheses(pids, preds, top: int = 3) -> list[dict]:
@@ -107,19 +141,20 @@ def run(teacher, ds: VeRiDataset, n: int = 2000, batch: int = 32, device: str = 
     for ids in per_class.values():  # m images per class, evenly spaced
         idx += [ids[j] for j in np.unique(np.linspace(0, len(ids) - 1, min(m, len(ids))).astype(int))]
     idx.sort()
-    labels, preds, top, pids = [], [], [], []
+    labels, preds, top, pids, all_logits = [], [], [], [], []
     for s in range(0, len(idx), batch):
         items = [ds[i] for i in idx[s:s + batch]]
         _, logits = teacher(torch.stack([it[0] for it in items]).to(device))
         v, a = logits.max(1)
         labels += [it[1] for it in items]
         pids += [ds.pids[i] for i in idx[s:s + batch]]
+        all_logits.append(logits.cpu().numpy())
         preds += a.cpu().tolist()
         top += v.cpu().tolist()
     pids_by_label = {l: p for p, l in ds.pid_map.items()}
     res = analyse(labels, preds, top, pids_by_label)
     res.update(num_images=len(idx), num_classes_ours=ds.num_classes, num_classes_teacher=teacher.num_classes, label_order=ds.label_order)
-    table = res["table"] = class_table(pids, preds, top)
+    table = res["table"] = class_table(pids, preds, top, np.concatenate(all_logits))
     rows = [t["modal_row"] for t in table]
     res["purity"] = {"mean": float(np.mean([t["purity"] for t in table])), "ge_half": sum(t["purity"] >= 0.5 for t in table),
                      "distinct_rows": len(set(rows)), "injective": len(set(rows)) == len(rows)}
@@ -143,6 +178,11 @@ def hypothesis_lines(res: dict) -> list[str]:
                      + ("" if best["excluded_pid"] is None else f" --exclude-pids {best['excluded_pid']}") + "  (accuracy ~1.0, exit 0)")
     elif best["class_score"] >= 0.5:
         lines.append(f"Best hypothesis explains only {best['class_score']:.1%} of the classes (partial match, e.g. several missing ids): {flags(best)}")
+    elif pu["mean"] >= 0.9:
+        lines.append(f"NO string / numeric order explains 50% of the classes (best {best['class_score']:.1%}), but every class is recognised (mean purity {pu['mean']:.3f}): "
+                     "the teacher classifier is USABLE, its rows follow a PERMUTED order. Build the exact pid -> row map from the teacher with\n"
+                     f"  python -m distill.check_labels --data-root {res.get('data_root', '<VeRi>')} --n 6000 --write-map experiments/label_map.json\n"
+                     "and train with --set data.label_map=experiments/label_map.json")
     else:
         lines.append(f"NO hypothesis explains {50}% of the classes (best {best['class_score']:.1%}): the teacher classifier does not match these identities at all "
                      "(string / numeric order, any single missing id): the classifier may be unusable. Check that the FEATURES are fine with "
@@ -179,19 +219,49 @@ def main(argv=None, teacher=None) -> int:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--exclude-pids", type=int, nargs="*", default=[], help="check a candidate exclusion")
     ap.add_argument("--label-order", choices=("string", "numeric"), default="string", help="check a candidate class order (data.label_order)")
+    ap.add_argument("--write-map", metavar="PATH", help="write label_map.json (pid -> teacher row, extra pids) built from the teacher's modal rows; use --n 6000")
+    ap.add_argument("--label-map", metavar="PATH", help="confirm a label_map.json: labels = its rows, excluded pids dropped (accuracy ~1.0, exit 0)")
     ap.add_argument("--dump", help="write the per-class table (pid, modal row, purity, ...) and the hypotheses to this json")
     args = ap.parse_args(argv)
     if teacher is None:
         from .teacher import build_teacher_cli
 
         teacher = build_teacher_cli(args.device)
-    ds = VeRiDataset(args.data_root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=args.exclude_pids, label_order=args.label_order)
+    ds = VeRiDataset(args.data_root, "train", build_transform({"size": TEACHER_SIZE}, train=False), exclude_pids=args.exclude_pids, label_order=args.label_order,
+                    label_map=args.label_map)
     res = run(teacher, ds, args.n, args.batch, args.device)
     res["data_root"] = args.data_root
     print(report(res))
+    code = 0 if res["accuracy"] >= 0.5 else 1
+    if args.write_map:
+        lm, lines = build_map(res["table"], teacher.num_classes, args.exclude_pids)
+        print("\n".join(lines))
+        if lm is None:
+            code = 1
+        else:
+            lm.update(n=res["num_images"], teacher_weights_sha256=_weights_sha256())
+            Path(args.write_map).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.write_map).write_text(json.dumps(lm, indent=1) + "\n")
+            print(f"label map written: {args.write_map} ({len(lm['pid_to_row'])} pids -> rows, excluded pids {lm['excluded_pids']}). Confirm: "
+                  f"python -m distill.check_labels --data-root {args.data_root} --label-map {args.write_map}   (accuracy ~1.0); train with --set data.label_map={args.write_map}")
+            code = 0  # the written map is what counts; the accuracy above was measured with the default labels
     if args.dump:
         Path(args.dump).write_text(json.dumps({k: res[k] for k in ("table", "hypotheses", "purity", "histogram", "accuracy", "label_order")}, indent=1, default=str) + "\n")
-    return 0 if res["accuracy"] >= 0.5 else 1
+    return code
+
+
+def _weights_sha256():
+    import hashlib
+    import os
+
+    p = os.environ.get("REID_WEIGHTS", "").strip()
+    if not p or not Path(p).is_file():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 if __name__ == "__main__":
