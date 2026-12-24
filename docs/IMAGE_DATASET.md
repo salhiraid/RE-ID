@@ -68,7 +68,8 @@ Result per image: make, model, production years of that generation, colour, body
 python -m internal_dataset ask --config /data/photos/v1.yaml
 ```
 Put the saved `page_001.csv` into `work/answers/` and run `ask` again for the next page. It prints how many "same" pairs are probably left, how often a second look confirmed the first
-answer, and how many model names were right. Stop when few pairs are left. "Cannot tell" is a good answer; a wrong "same" is the worst one.
+answer, and how many model names were right. Stop when few pairs are left. "Cannot tell" is a good answer; a wrong "same" is the worst one. A name that is
+clicked as wrong is removed from that vehicle.
 
 **3. Build.**
 ```bash

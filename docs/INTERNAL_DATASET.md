@@ -75,6 +75,11 @@ For images without annotation, before `build`:
 ```bash
 python -m internal_dataset calibrate --config /data/internal/annotated.yaml --out /data/internal/calibration.npz
 ```
+Optional, before `build`: make, model and years per vehicle from a vision-language model on your own server (3 images per vehicle; set `work` in the config, see
+`docs/IMAGE_DATASET.md` section 3). It fills `name`, `make`, `model`, `years` in `vehicles.csv` and keeps different models out of one look-alike group:
+```bash
+python -m internal_dataset describe --config /data/internal/v1.yaml
+```
 Every option is explained in `configs/internal_dataset.yaml`; `--set key=value` overrides one.
 
 ## 6. Training strategy

@@ -220,7 +220,8 @@ class Vehicles:
     def __init__(self, photos: Photos, votes: dict, target: float):
         self.photos, ix = photos, photos.index
         known = [(ix[a], ix[b], v) for (a, b), v in votes.items() if a in ix and b in ix]
-        self.score = Score(photos, [(i, j, v.count(SAME) / len(v)) for i, j, v in known], target)
+        clear = [(i, j, v.count(SAME), v.count(DIFFERENT)) for i, j, v in known]  # "cannot tell" teaches nothing
+        self.score = Score(photos, [(i, j, s / (s + d)) for i, j, s, d in clear if s + d], target)
         self.p = self.score.p(photos.facts) if len(photos.pairs) else np.zeros(0)
         p = self.score.p(photos.compare([i for i, _, _ in known], [j for _, j, _ in known])) if known else []
         final = [(i, j, len(v), *verdict(v, q)) for (i, j, v), q in zip(known, p)]
@@ -283,7 +284,17 @@ class Vehicles:
         return self.find(b) in self.banned[self.find(a)]
 
 
+def drop_wrong_models(model: dict, attributes: dict) -> dict:
+    """The descriptions without the names that a person called wrong. The wrong name stays in `not_model`, for the other photos of that vehicle."""
+    out = dict(attributes)
+    for uid, ok in model.items():
+        a = attributes.get(uid, {})
+        if not ok and a.get("make"):
+            out[uid] = {**a, "make": None, "model": None, "years": None, "not_model": D.model_key(a) or (a["make"], None)}
+    return out
+
+
 def model_check(model: dict, attributes: dict) -> dict:
     """How often the described model was right, by the person's clicks on the pages."""
-    seen = [ok for uid, ok in model.items() if attributes.get(uid, {}).get("make")]
+    seen = [ok for uid, ok in model.items() if attributes.get(uid, {}).get("make") or attributes.get(uid, {}).get("not_model")]
     return {"checked": len(seen), "right": round(float(np.mean(seen)), 3) if seen else None}

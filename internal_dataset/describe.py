@@ -107,9 +107,14 @@ def same_model(a: dict, b: dict) -> bool | None:
     return True
 
 
+def years_text(a: dict) -> str:
+    """2019-2023, 2019-now, or empty."""
+    return f"{a['years'][0]}-{a['years'][1] if a['years'][1] < STILL_BUILT else 'now'}" if a.get("years") else ""
+
+
 def label(a: dict) -> str:
     """white_peugeot_208_2019-2023, with 'unknown' for a missing colour or make."""
-    years = f"{a['years'][0]}-{a['years'][1] if a['years'][1] < STILL_BUILT else 'now'}" if a.get("years") else None
+    years = years_text(a)
     parts = [a.get("colour") or "unknown", a.get("make") or "unknown", a.get("model"), years]
     return "_".join(p.replace(" ", "-") if p is not years else p for p in parts if p)
 

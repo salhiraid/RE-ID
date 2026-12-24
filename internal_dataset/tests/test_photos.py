@@ -56,6 +56,7 @@ class NameTests(unittest.TestCase):
     def test_label(self):
         self.assertEqual(D.label({"colour": "white", "make": "alfa romeo", "model": "giulia", "years": [2016, 2100]}), "white_alfa-romeo_giulia_2016-now")
         self.assertEqual(D.label({}), "unknown_unknown")
+        self.assertEqual([D.years_text(a) for a in ({"years": [2010, D.STILL_BUILT]}, {"years": [2010, 2014]}, {})], ["2010-now", "2010-2014", ""])
 
 
 class AnswerTests(unittest.TestCase):
@@ -190,6 +191,13 @@ class AutomaticTests(unittest.TestCase):
         self.assertGreater(r["precision"], 0.99)
         self.assertGreater(r["recall"], 0.95)
 
+    def test_cannot_tell_teaches_nothing(self):
+        photos, votes = L.Photos(self.crops, {}), self.votes(30)
+        unsure = {(f"{i}.jpg", f"{i + 1}.jpg"): ["unsure"] for i in range(201, 440, 3)}  # pairs of one vehicle
+        a, b = (L.Vehicles(photos, v, 0.95) for v in (votes, {**votes, **unsure}))
+        np.testing.assert_allclose(a.score.w, b.score.w)
+        self.assertEqual(a.score.answered, b.score.answered)
+
     def test_a_contradicting_model_is_never_joined_alone(self):
         model = {f"{i}.jpg": {"make": "fiat", "model": "panda" if i % 3 else "punto"} for i in range(450)}
         v = L.Vehicles(L.Photos(self.crops, model), self.votes(30), 0.95)
@@ -275,6 +283,23 @@ class PhotoTests(Base):
         of = {r["pid"]: r["uid"] for r in self.crops}
         right = [self.looks[self.true(of[r["pid"]])]["model"] == (r["make"], r["model"]) for r in named]
         self.assertGreater(np.mean(right), 0.85)
+
+    def test_a_name_called_wrong_leaves_the_vehicle(self):
+        right = [r for r in self.vehicles if r["model"] and int(r["n_crops"]) > 1]
+        uid = {r["pid"]: r["uid"] for r in self.crops}[right[0]["pid"]]
+        self.assertTrue(self.attr[uid]["make"])
+        path = self.td / "work" / "answers" / "names.csv"
+        path.write_text(f'uid_a,uid_b,answer\n"{uid}","#model",wrong\n', encoding="utf-8")
+        try:
+            cfg = cli.load_config(self.path, [f"out_dir={self.td / 'renamed'}", "sheets=false"])
+            B.build(cfg)
+            self.assertEqual(Q.ask(*B.load_photos(cfg), self.td / "work", cfg, B.read_crop, write=False)[0]["model_names"], {"checked": 1, "right": 0.0})
+        finally:
+            path.unlink()
+        new = {r["uid"]: r["pid"] for r in rows(self.td / "renamed" / "crops.csv")}[uid]
+        r = next(r for r in rows(self.td / "renamed" / "vehicles.csv") if r["pid"] == new)
+        self.assertEqual((r["make"], r["model"], r["years"]), ("", "", ""))
+        self.assertTrue(r["name"].startswith(f"{r['colour']}_unknown"))
 
     def test_contradicting_answers(self):
         crops = self.photos.crops[:3]

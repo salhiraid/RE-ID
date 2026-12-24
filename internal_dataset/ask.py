@@ -21,7 +21,7 @@ import numpy as np
 from . import describe as D
 from .link import Photos, Vehicles, model_check, quality, read_answers
 
-THUMB = 190
+THUMB = 420
 
 
 def _thumb(img) -> str:

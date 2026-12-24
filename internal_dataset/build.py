@@ -180,6 +180,7 @@ def load_photos(cfg: dict) -> tuple[L.Photos, dict]:
     attributes = D.read_attributes(work / "attributes.jsonl")
     if not any(c.uid in attributes for c in crops):
         log.warning("no descriptions in %s: run `describe` first, else model, years and visible side are unknown and many more questions are needed", work)
+    attributes = L.drop_wrong_models(L.read_answers(work / "answers")[1], attributes)
     return L.Photos(crops, attributes, cfg["photos"]["neighbours"]), attributes
 
 
@@ -433,6 +434,8 @@ def build(cfg: dict) -> dict:
     attrs = {}
     for n in picked:
         known = [attributes[c.uid] for c in vehicles[n] if c.uid in attributes]
+        no = {a["not_model"] for a in known if a.get("not_model")}
+        known = [{**a, "make": None, "model": None, "years": None} if (D.model_key(a) or (a.get("make"), None)) in no else a for a in known]
         if known:
             attrs[n] = D.vote(known, cfg["vlm"]["min_agreement"])
     if joined is not None:
@@ -498,7 +501,7 @@ def export(out: Path, vehicles: dict, info: dict, gid: dict, split: dict, cfg: d
         known, a = i["colour"].max() >= 0.4, i["attr"]
         shown = {**a, "colour": A.COLOURS[i["colour"].argmax()] if known else None}
         vehicle_rows.append(dict(zip(VEHICLE_FIELDS, (
-            pid, 1, "", gid[n], f"{D.label(shown)}_{pid:04d}", a.get("make") or "", a.get("model") or "", "-".join(map(str, a["years"])) if a.get("years") else "",
+            pid, 1, "", gid[n], f"{D.label(shown)}_{pid:04d}", a.get("make") or "", a.get("model") or "", D.years_text(a),
             _r(a["model_agreement"]) if a.get("model") else "", A.COLOURS[i["colour"].argmax()] if known else "unknown", _r(i["colour"].max()),
             "" if i["type"] is None else A.VERI_TYPES[i["type"].argmax()], "" if i["type"] is None else _r(i["type"].max()), _r(i["size"]),
             split[n], video[n], cs[0].site or "", n, cfg["labels"], len(cs), len({c.view for c in cs} - {"unknown"}), _r(V.azimuth_span(cs), 0),
