@@ -58,6 +58,7 @@ class VideoInfo:
     folder: Path
     tracks_without_identity: tuple = ()  # track ids with no identity_id (tracklet_id is used as the identity)
     tracks_without_ids: tuple = ()       # track ids with neither identity_id nor tracklet_id (a default id is used)
+    old_view_angle: bool = False         # built with dataset_generator 0.1.0: view_azimuth_deg does not change while a car drives past
 
 
 def _num(x):
@@ -166,7 +167,8 @@ def _read_video(root: Path, video_id: str, labels, check_files: bool):
         pov=meta.get("pov"), time=meta.get("time"), calibration_available=bool(cal.get("available")),
         n_crops_meta=int(meta.get("n_crops", n_expected)), n_tracks_meta=int(meta.get("n_tracks", len(meta.get("tracks", [])))),
         effective_fps=_num(cp.get("effective_fps")), quality_params=meta.get("quality_params"), folder=folder,
-        tracks_without_identity=tuple(no_identity), tracks_without_ids=tuple(no_ids))
+        tracks_without_identity=tuple(no_identity), tracks_without_ids=tuple(no_ids),
+        old_view_angle=cp.get("generator_version") == "0.1.0")
     if labels is None and info.n_crops_meta != len(records):
         raise ValueError(f"{video_id}: meta.json n_crops={info.n_crops_meta} but tracks list {len(records)} kept crops")
     return records, info
@@ -201,6 +203,11 @@ def load_dataset_with_info(root, video_ids: Optional[Iterable[str]] = None, labe
         if info.tracks_without_ids:
             print(f"WARNING: {vid}: tracks {list(info.tracks_without_ids)} have neither identity_id nor tracklet_id; "
                   f"'{vid}_<track_id>' is used as their identity", file=sys.stderr)
+    old = [vid for vid, info in infos.items() if info.old_view_angle]
+    if old:
+        print(f"WARNING: {len(old)} of {len(infos)} videos were built with dataset_generator 0.1.0, whose view_azimuth_deg is measured from the "
+              f"camera's optical axis: their delta-azimuth bins are wrong. Run dataset_generator again (same crops, the templates stay valid)",
+              file=sys.stderr)
     if verbose:
         _print_summary(records, infos)
         n_no_id = sum(len(i.tracks_without_identity) for i in infos.values())

@@ -25,6 +25,11 @@ object-balanced weights use identities. Tracker track IDs must not be used as th
 **Occlusion.** A crop is occluded if `occluded_annot` is true or `overlap_by_closer_box` > 0.3. When *neither* field is present the
 occlusion is **unknown**: a pair with an unknown crop falls in the occlusion bin `unknown`, never in `both_visible`.
 
+**View angle.** `view_azimuth_deg` is the angle from the driving direction to the line vehicle -> camera, signed: 0 = the front is seen, 90 = the left
+side, -90 = the right side, 180 = the rear. The delta-azimuth bins use the difference wrapped to 0..180. Sets built with `dataset_generator` 0.1.0
+(`crop_params.generator_version`) hold another angle, measured from the camera's optical axis: it does not change while a vehicle drives past, so
+their delta-azimuth bins are wrong. The loader prints a WARNING for them. Do not compare these bins between old and new sets.
+
 **Missing information.** Without calibration (`calibration.available` false) `position_reliable` is false, so the delta-position and
 delta-azimuth bins are `unknown` for that video, and `make_split.py` says so (it does not require calibration unless `--require-calibration`
 is given). Without keypoints the keypoint bins are `unknown`. The `plain`, per-site and site-matching evaluations do not use these axes.

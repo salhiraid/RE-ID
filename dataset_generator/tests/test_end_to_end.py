@@ -129,6 +129,13 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(all(c["view_bin"] == "rear" for c in by[1]["crops"][1:-1]))
         self.assertTrue(all(c["view_bin"] == "front" for c in by[2]["crops"][1:-1]))
         self.assertTrue(all(c["view_bin"] == "unknown" for c in by[3]["crops"]))  # stationary van
+        for tid, d, x in ((1, 1, -2.0), (2, -1, 2.0)):  # camera at (0, -15): the angle of every frame, also at the two ends of the track
+            for c in by[tid]["crops"]:
+                y = 0.5 * c["frame"] if d == 1 else 14.5 - 0.5 * c["frame"]
+                want = np.degrees(np.arctan2(-d * (0 - x), d * (-15 - y)))
+                self.assertLess(abs((c["view_azimuth_deg"] - want + 180) % 360 - 180), 0.5, (tid, c["frame"]))
+        self.assertGreater(np.ptp([abs(c["view_azimuth_deg"]) for c in by[2]["crops"]]), 3)  # it changes although the car drives straight
+        self.assertEqual(m["crop_params"]["generator_version"], "0.2.0")
         c = by[1]["crops"][10]
         self.assertEqual(c["frame"], 10)
         self.assertTrue(c["position_reliable"])

@@ -1,8 +1,8 @@
 """Which side of the vehicle a crop shows, and the choice of a few different views per vehicle.
 
-The generator's view_azimuth_deg compares the driving direction with the camera's OPTICAL AXIS. A car that drives straight has a constant
-direction, so that angle is constant over the whole track although we first see its front and then its side. Here the reference is the line
-of sight (vehicle -> camera), which changes as the car passes, and the angle is signed (left and right sides are different views).
+The angle is dataset_generator.geometry.view_azimuth_deg: driving direction against the line of sight (vehicle -> camera), signed. It is computed
+again here and not read from meta.json, because a track_set has none and sets built with generator 0.1.0 hold a wrong one (measured from the
+camera's optical axis, constant while a car drives past).
 
 The camera's ground position is not in meta.json. It follows from the road positions P and the camera distances d of the crops of one video:
 |P - C|^2 + H^2 = d^2 is linear in (C, |C|^2 + H^2). No calibration file is needed.
@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections import defaultdict
 
 import numpy as np
+
+from dataset_generator.geometry import velocity_xy, view_azimuth_deg
 
 SECTORS = ("front", "front_left", "left", "rear_left", "rear", "rear_right", "right", "front_right")  # 45 degrees each, centred on 0, 45, ...
 
@@ -40,9 +42,9 @@ def headings(t, pos, window_s: float, min_speed: float) -> list:
     out: list = [None] * len(t)
     for i in range(len(t)):
         near = np.abs(t - t[i]) <= window_s
-        if near.sum() < 2 or np.ptp(t[near]) <= 0:
+        v = velocity_xy(t[near], pos[near])
+        if v is None:
             continue
-        v = np.polyfit(t[near] - t[i], pos[near], 1)[0]
         speed = np.linalg.norm(v)
         if speed >= min_speed:
             out[i] = v / speed
@@ -71,8 +73,7 @@ def set_azimuths(crops, window_s: float = 0.5, min_speed: float = 1.0) -> dict:
             tr.sort(key=lambda c: c.time_s)
             for c, h in zip(tr, headings([c.time_s for c in tr], [c.pos for c in tr], window_s, min_speed)):
                 if h is not None:
-                    r = cam[:2] - np.asarray(c.pos)
-                    c.azimuth = float(np.degrees(np.arctan2(h[0] * r[1] - h[1] * r[0], h @ r)))  # > 0: the camera is on the vehicle's left
+                    c.azimuth = view_azimuth_deg(h, cam[:2] - np.asarray(c.pos))
                     c.view = sector(c.azimuth)
     return cams
 

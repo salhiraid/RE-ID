@@ -39,6 +39,16 @@ class IdentityLabelTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_old_view_angle_is_reported(self):
+        path = Path(self.tmp.name) / "videos" / "v0" / "meta.json"
+        meta = json.loads(path.read_text())
+        for version, old in (("0.1.0", True), ("0.2.0", False), (None, False)):
+            path.write_text(json.dumps({**meta, "crop_params": {"generator_version": version}}))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                _, infos = load_dataset_with_info(self.tmp.name, verbose=False, check_files=False, sample_images=0)
+            self.assertEqual((infos["v0"].old_view_angle, "view_azimuth_deg" in err.getvalue()), (old, old))
+
     def test_identity_is_track_identity_else_tracklet(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

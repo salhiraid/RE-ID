@@ -55,37 +55,40 @@ def overlap_fraction(a: dict, b: dict) -> float:
     return float(ix * iy / area) if area > 0 else 0.0
 
 
-def toward_camera_xy(rotation: np.ndarray) -> Optional[np.ndarray]:
-    """Horizontal (road-plane) unit vector pointing from the road towards the camera.
+def velocity_xy(t, xy) -> Optional[np.ndarray]:
+    """Velocity (per unit of t) of a line fitted through road positions xy (n, 2) at times t. None without two different times.
 
-    The camera optical axis in world coordinates is R^T @ [0,0,1]; towards the camera is its negative.
-    Returns None when the axis is (nearly) vertical, so no heading can be defined.
+    Two neighbouring video frames are not enough to get the driving direction: the vehicle moves by less than the jitter of its box, and the
+    direction flips. Give this function the positions of about one second.
     """
-    axis = rotation.T @ np.array([0.0, 0.0, 1.0])
-    v = -axis[:2]
-    n = float(np.linalg.norm(v))
-    return None if n < 1e-6 else v / n
+    t, xy = np.asarray(t, dtype=float), np.asarray(xy, dtype=float)
+    if len(t) < 2 or np.ptp(t) <= 0:
+        return None
+    t = t - t.mean()
+    return t @ xy / (t @ t)
 
 
-def heading_angle_deg(motion_xy: np.ndarray, toward_cam_unit: np.ndarray) -> float:
-    """Angle in [0, 180] between the motion direction and the direction towards the camera.
+def view_azimuth_deg(motion_xy, to_camera_xy) -> Optional[float]:
+    """Which side of the vehicle the camera sees: signed angle in (-180, 180] from the driving direction to the line of sight.
 
-    0 = moving towards the camera (we see the front), 180 = moving away (we see the rear).
+    motion_xy: driving direction on the road plane. to_camera_xy: camera position minus vehicle position on the road plane, for THIS crop:
+    the camera's optical axis is no substitute, it does not change while a vehicle drives past.
+    0 = we see the front, 180 = the rear, 90 = the left side, -90 = the right side (road axes right-handed, z up).
+    None when the vehicle does not move or stands under the camera.
     """
-    m = np.asarray(motion_xy, dtype=float)
-    n = float(np.linalg.norm(m))
-    if n < 1e-9:
-        return float("nan")
-    c = float(np.clip(np.dot(m / n, toward_cam_unit), -1.0, 1.0))
-    return math.degrees(math.acos(c))
+    m, r = np.asarray(motion_xy, dtype=float)[:2], np.asarray(to_camera_xy, dtype=float)[:2]
+    if np.linalg.norm(m) < 1e-9 or np.linalg.norm(r) < 1e-6:
+        return None
+    return math.degrees(math.atan2(m[0] * r[1] - m[1] * r[0], float(m @ r)))
 
 
-def viewpoint_bin(azimuth_deg: float, front_max_deg: float, rear_min_deg: float) -> str:
-    if azimuth_deg is None or (isinstance(azimuth_deg, float) and math.isnan(azimuth_deg)):
+def viewpoint_bin(azimuth_deg: Optional[float], front_max_deg: float, rear_min_deg: float) -> str:
+    """front / side / rear from the size of the angle; left and right are told apart by the sign of view_azimuth_deg."""
+    if azimuth_deg is None or math.isnan(azimuth_deg):
         return "unknown"
-    if azimuth_deg <= front_max_deg:
+    if abs(azimuth_deg) <= front_max_deg:
         return "front"
-    if azimuth_deg >= rear_min_deg:
+    if abs(azimuth_deg) >= rear_min_deg:
         return "rear"
     return "side"
 

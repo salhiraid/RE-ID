@@ -11,7 +11,6 @@ from __future__ import annotations
 import csv
 import json
 import logging
-import math
 import random
 import time
 from bisect import bisect_left, bisect_right
@@ -25,10 +24,11 @@ import yaml
 from . import __version__
 from .calib import Plane, load_calibration, CalibrationError
 from .geometry import (ground_fraction, ground_point_px, is_cut_by_edge, passes_min_size, map_class,
-                       in_zone, overlap_fraction, toward_camera_xy, heading_angle_deg, viewpoint_bin,
+                       in_zone, overlap_fraction, velocity_xy, view_azimuth_deg, viewpoint_bin,
                        letterbox_crop, sharpness)
 from .inputs import discover, usable_ids, parse_cvat
 
+VIEW_WINDOW_S = 0.5  # default of viewpoint.window_s, for configs written before it existed
 log = logging.getLogger("dataset_generator")
 
 REASON_STEP = {
@@ -134,34 +134,29 @@ def _decide(r, ann, cfg, n_frames, seen):
     return None
 
 
-def _viewpoint(pts, frame, own, fps, speed_min, toward, fmax, rmin):
-    """pts: sorted list of (frame, x, y) of reliable road positions for the track.
-    Returns (azimuth_deg or None, bin, speed or None) using the neighbours of `frame`."""
-    if toward is None or not pts:
-        return None, "unknown", None
+def _viewpoint(pts, frame, own, fps, v, camera_xy):
+    """pts: sorted list of (frame, x, y) of reliable road positions for the track; own: the one of `frame`, or None; v: config `viewpoint`.
+    Returns (azimuth_deg or None, bin, speed or None). The driving direction is fitted over +-window_s (at least the neighbouring positions, for
+    very low frame rates); the line of sight starts at the vehicle's position in this frame, or on the fitted line when that is not reliable."""
     frames = [p[0] for p in pts]
-    lo_i = bisect_left(frames, frame) - 1
-    hi_i = bisect_right(frames, frame)
-    lo = pts[lo_i] if lo_i >= 0 else None
-    hi = pts[hi_i] if hi_i < len(pts) else None
-    if lo is None or hi is None:
-        other = lo or hi
-        if own is None or other is None:
+    half = v.get("window_s", VIEW_WINDOW_S) * fps
+    near = pts[bisect_left(frames, frame - half):bisect_right(frames, frame + half)]
+    if len({p[0] for p in near}) < 2:
+        near = pts[max(0, bisect_left(frames, frame) - 1):bisect_right(frames, frame) + 1]
+        if own is None and not (near and near[0][0] < frame < near[-1][0]):
             return None, "unknown", None
-        a, b = (own, other) if other[0] > frame else (other, own)
-    else:
-        a, b = lo, hi
-    dt = (b[0] - a[0]) / fps
-    if dt <= 0:
+    t, xy = np.array([p[0] for p in near], dtype=float) / fps, np.array([p[1:] for p in near], dtype=float)
+    motion = velocity_xy(t, xy)
+    if motion is None:
         return None, "unknown", None
-    motion = np.array([b[1] - a[1], b[2] - a[2]]) / dt
     speed = float(np.linalg.norm(motion))
-    if speed <= speed_min:
+    if speed <= v["speed_min_mps"]:
         return None, "unknown", speed
-    az = heading_angle_deg(motion, toward)
-    if math.isnan(az):
+    here = np.array(own[1:]) if own is not None else xy.mean(0) + motion * (frame / fps - t.mean())
+    az = view_azimuth_deg(motion, np.asarray(camera_xy) - here)
+    if az is None:
         return None, "unknown", speed
-    return round(az, 2), viewpoint_bin(az, fmax, rmin), speed
+    return round(az, 2), viewpoint_bin(az, v["front_max_deg"], v["rear_min_deg"]), speed
 
 
 def process_video(vf, cfg, out_dir: Path, dry_run: bool, summary: dict, removed: list) -> dict:
@@ -203,7 +198,7 @@ def process_video(vf, cfg, out_dir: Path, dry_run: bool, summary: dict, removed:
             pts_by_track[r["track_id"]].append((r["frame"], r["pos"][0], r["pos"][1]))
     for pts in pts_by_track.values():
         pts.sort()
-    toward = toward_camera_xy(cam.extrinsics.rotation)
+    camera_xy = [float(v) for v in cam.extrinsics.translation[:2]]
 
     seen = set()
     kept, rejected = [], []
@@ -221,8 +216,7 @@ def process_video(vf, cfg, out_dir: Path, dry_run: bool, summary: dict, removed:
     for r in kept:
         pts = pts_by_track.get(r["track_id"], [])
         own = (r["frame"], r["pos"][0], r["pos"][1]) if (r["pos"] is not None and not r["cut"]) else None
-        az, vb, speed = _viewpoint(pts, r["frame"], own, fps, cfg["viewpoint"]["speed_min_mps"], toward,
-                                   cfg["viewpoint"]["front_max_deg"], cfg["viewpoint"]["rear_min_deg"])
+        az, vb, speed = _viewpoint(pts, r["frame"], own, fps, cfg["viewpoint"], camera_xy)
         r["az"], r["vbin"], r["speed"] = az, vb, speed
         summary["viewpoint"][vb] += 1
 
@@ -360,7 +354,7 @@ def _video_meta(vid, vf, cal, cfg, fps, tracks, rej_meta, n_crops):
                         "ground_fractions": _ground_fracs(cfg), "generator_version": __version__},
         "quality_params": {"min_box_px": c["min_box_px"], "distance_max_m": g["distance_max_m"],
                            "cut_by_edge_action": g["cut_by_edge_action"], "speed_min_mps": v["speed_min_mps"],
-                           "viewpoint_front_max_deg": v["front_max_deg"],
+                           "viewpoint_window_s": v.get("window_s", VIEW_WINDOW_S), "viewpoint_front_max_deg": v["front_max_deg"],
                            "viewpoint_rear_min_deg": v["rear_min_deg"], "overlap_occlusion_threshold": 0.3,
                            "keep_classes": cfg["keep_classes"]},
         "source_files": {"video": vf.video.name, "annotation": vf.annotation.name,

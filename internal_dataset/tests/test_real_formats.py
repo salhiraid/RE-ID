@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import logging
 import tempfile
 import unittest
@@ -69,6 +70,10 @@ class RealFormatTests(unittest.TestCase):
         crops = load_kit(self.td / "out")
         self.check(crops)
         self.assertTrue(any(c.occluded for c in crops))
+        meta = json.loads((self.td / "out" / "videos" / "a" / "meta.json").read_text())
+        stored = {f"a/{c['crop_file']}": c["view_azimuth_deg"] for t in meta["tracks"] for c in t["crops"]}
+        for c in crops:  # the generator and the builder agree on angle and sign
+            self.assertLess(abs((c.azimuth - stored[c.uid] + 180) % 360 - 180), 3, c.uid)
 
     def test_track_set(self):
         cfg = {"eval_all": str(self.td / "eval"), "tracking_dir": str(self.td / "tracking"), "videos_dir": str(self.td / "videos"),

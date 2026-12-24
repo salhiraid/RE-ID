@@ -57,10 +57,11 @@ distance_m = ||camera.extrinsics.translation - point_road||
 
 ## 5. Viewpoint
 
-- For each track with at least 2 usable 3D positions, take the displacement of `(x_road, y_road)` between frames and the frame rate.
-- Speed = displacement / elapsed time. Only if speed > 1 m/s, the driving direction gives the vehicle heading relative to the camera axis → `front`, `side`, or `rear`.
-- Otherwise `viewpoint = unknown`.
-- Threshold values (1 m/s, the angle bins) are config values.
+- Driving direction and speed: line fit through the `(x_road, y_road)` of the track within ±0.5 s of the frame. Two neighbouring frames are not enough: at 25 fps and 10 m/s, 0.5 px of box jitter gave a median error of 5° and flips by 180°; the fit gives 0.2° (synthetic camera).
+- View angle (`view_azimuth_deg`) = angle from the driving direction to the **line from the vehicle to the camera** in this frame, signed: 0 = front, 90 = left side, -90 = right side, ±180 = rear. It changes while a car drives straight past the camera.
+- `|angle|` ≤ 45° → `front`, ≥ 135° → `rear`, otherwise `side` (`view_bin`). Speed ≤ 1 m/s, or fewer than 2 usable positions → `unknown`.
+- The window, 1 m/s and the angle bins are config values (`viewpoint` in `configs/dataset_generator.yaml`).
+- Generator 0.1.0 measured the angle from the camera's optical axis, without a sign. `crop_params.generator_version` in `meta.json` tells which one a set holds; run the generator again to correct an old set. Crops, boxes, positions and distances are the same, so extracted templates stay valid.
 
 ## 6. Output format
 
@@ -73,7 +74,7 @@ distance_m = ||camera.extrinsics.translation - point_road||
 
 The evaluation protocol encodes every crop pair (same object or not) and bins metrics on four axes:
 - **Δ position** — 3D distance between the two crops' vehicles.
-- **Δ azimuth** — difference in viewpoint angle.
+- **Δ azimuth** — difference in viewpoint angle (section 5), wrapped to 0..180°.
 - **Occlusion** — occlusion status of the pair.
 - **Keypoints** — keypoint-based difficulty. **Requires keypoint data that the pipeline above does not produce.** Source needed (see section 8).
 

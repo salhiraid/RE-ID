@@ -41,8 +41,9 @@ ignore_labels: [zone_a_ignorer, ignore_region]   # boxes defining ignore zones (
 
 viewpoint:
   speed_min_mps: 1.0
-  # Heading relative to the camera axis, folded to [0, 180] degrees: <= front_max -> front,
-  # >= rear_min -> rear, otherwise side. Values are config, see viewpoint.py.
+  window_s: 0.5                                  # driving direction and speed = line fit over +- this time (two frames alone are too noisy)
+  # Angle between the driving direction and the line from the vehicle to the camera (geometry.view_azimuth_deg):
+  # |angle| <= front_max -> front, >= rear_min -> rear, otherwise side.
   front_max_deg: 45
   rear_min_deg: 135
 
