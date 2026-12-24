@@ -24,6 +24,8 @@ Config as in section 3 of the doc. The model server runs on the user's machine. 
 python -m internal_dataset describe --config <yaml>
 ```
 Report how many images got a model (`with_model`). A low number on small crops is correct behaviour, not a bug; do not lower `vlm.min_agreement` to raise it.
+Agreement is not proof: on 48 public photos a 4B model named the make right in about 9 of 10, the model in about 6 of 10, also when its answers agreed. Quote `model_names` from `ask`,
+the share of right names on the own photos, whenever you report names. Use the 8B model or larger.
 
 ## 2. Ask a person
 ```bash

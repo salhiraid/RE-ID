@@ -51,6 +51,10 @@ Use null for everything that you cannot really see or recognise. A wrong answer 
 Answer with one JSON object and nothing else, with the keys clear, make, model, year_from, year_to, body, colour, end, nose_points_to, marks.
 """ + f"body is one of: {', '.join(VERI_TYPES)}. colour is one of: {', '.join(COLOURS)}."
 
+# Left or right needs its own question. Measured with Qwen3-VL-4B on 16 rear photos and their mirror images: nose_points_to said "left" for all 32. Asked for the
+# wheel at the far end it was right 31 times, and 31 of 32 on front views. Asked for the wheel at the near end it says "left" too often again.
+WHEELS = "Look at the wheels of the vehicle. Is its {far} wheel to the left or to the right of its {near} wheel in the picture? Answer with one word: left or right."
+
 
 def _null(kind, **kw):
     return {"anyOf": [{"type": kind, **kw}, {"type": "null"}]}
@@ -164,8 +168,9 @@ def parse(text: str) -> dict:
     years = [int(y[0]), int(min(y[1], STILL_BUILT))] if model and isinstance(y[0], int) and isinstance(y[1], int) and 1950 <= y[0] <= y[1] else None
     marks = [d["marks"]] if isinstance(d.get("marks"), str) else d["marks"] if isinstance(d.get("marks"), list) else []
     marks = [str(m) for m in marks if m and not re.search(r"plate|immatric", str(m), re.I)]
+    end = "none" if d.get("end") == "side" else d.get("end")  # a real model answers so without a JSON schema
     return {"make": make, "model": model, "years": years, "colour": d.get("colour") if d.get("colour") in COLOURS else None,
-            "body": d.get("body") if d.get("body") in VERI_TYPES else None, "azimuth": AZIMUTH.get((d.get("end"), d.get("nose_points_to"))), "marks": marks}
+            "body": d.get("body") if d.get("body") in VERI_TYPES else None, "azimuth": AZIMUTH.get((end, d.get("nose_points_to"))), "marks": marks}
 
 
 # ---- the server ----------------------------------------------------------------------------------------------------------
@@ -200,12 +205,13 @@ class Client:
             s = max(1.0, 448 / max(cut.shape[:2]))
             yield cv2.resize(cut, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC) if s > 1 else cut
 
-    def _post(self, img, k: int) -> str:
+    def _post(self, img, k: int, text: str = PROMPT, schema: dict | None = SCHEMA) -> str:
         jpg = base64.b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()).decode()
-        body = {"model": self.cfg["model"], "temperature": 0.0 if k == 0 else 0.7, "seed": k, "max_tokens": 400,
-                "response_format": {"type": "json_schema", "json_schema": {"name": "vehicle", "schema": SCHEMA, "strict": True}},
+        body = {"model": self.cfg["model"], "temperature": 0.0 if k == 0 else 0.7, "seed": k, "max_tokens": 400 if schema else 8,
                 "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpg}"}},
-                                                            {"type": "text", "text": PROMPT}]}]}
+                                                            {"type": "text", "text": text}]}]}
+        if schema:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "vehicle", "schema": schema, "strict": True}}
         req = urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"})
         for attempt in range(3):
             try:
@@ -220,11 +226,27 @@ class Client:
         return ""
 
     def describe(self, img) -> dict:
-        answers = [parse(self._post(v, k)) for k, v in enumerate(self._views(img))]
+        views = list(self._views(img))
+        answers = [parse(self._post(v, k)) for k, v in enumerate(views)]
+        for a in answers:  # the votes decide how far the vehicle is turned, _nose decides to which side
+            a["azimuth"] = None if a["azimuth"] is None else abs(a["azimuth"])
         if min(img.shape[:2]) < self.cfg["min_side_px"]:  # too small to recognise a model: agreement would only show that it repeats its guess
             for a in answers:
                 a.update(make=None, model=None, years=None)
-        return vote(answers, self.cfg["min_agreement"])
+        out = vote(answers, self.cfg["min_agreement"])
+        if out["azimuth"] not in (None, 0.0, 180.0):
+            nose = self._nose(views[0], out["azimuth"] < 90)
+            out["azimuth"] = None if nose is None else out["azimuth"] if nose == "left" else -out["azimuth"]
+        return out
+
+    def _nose(self, img, front: bool) -> str | None:
+        """Edge of the picture that the nose points to. Asked for the picture and its mirror image: a model that only repeats its habit gives the same
+        answer twice, and then the side is unknown."""
+        text = WHEELS.format(far="rear", near="front") if front else WHEELS.format(far="front", near="rear")
+        said = [re.findall(r"left|right", self._post(v, 0, text, None).lower()) for v in (img, img[:, ::-1])]
+        if [len(set(s)) for s in said] != [1, 1] or said[0][0] == said[1][0]:
+            return None
+        return {"left": "right", "right": "left"}[said[0][0]] if front else said[0][0]
 
 
 # ---- files ---------------------------------------------------------------------------------------------------------------

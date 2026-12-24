@@ -1,6 +1,7 @@
 """Loose photos: descriptions, questions, vehicles, the finished set and the generated views, on drawn vehicles with known answers."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -77,7 +78,7 @@ class AnswerTests(unittest.TestCase):
         self.assertIsNone(D.parse(answer(year_from=2030, year_to=2020))["years"])
 
     def test_side_follows_from_the_picture(self):
-        for end, nose, want in (("front", "right", -45), ("rear", "left", 135), ("none", "left", 90), ("rear", "camera", 180), ("none", "camera", None), (None, None, None)):
+        for end, nose, want in (("front", "right", -45), ("rear", "left", 135), ("none", "left", 90), ("rear", "camera", 180), ("side", "right", -90), ("none", "camera", None), (None, None, None)):
             self.assertEqual(D.parse(answer(end=end, nose_points_to=nose))["azimuth"], want)
 
     def test_plates_are_not_stored(self):
@@ -92,14 +93,20 @@ class ServerTests(Base):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.seen = []
+        cls.seen, cls.end, cls.habit = [], "front", None
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 cls.seen.append(body)
                 code = 400 if body["model"] == "missing" else 200
-                text = answer(model="208" if body["seed"] < 2 else "2008")
+                parts = body["messages"][0]["content"]
+                if "response_format" in body:
+                    text = answer(model="208" if body["seed"] < 2 else "2008", end=cls.end)
+                else:  # the question about the wheels: the far one is on the bright side of the test pictures
+                    img = cv2.imdecode(np.frombuffer(base64.b64decode(parts[0]["image_url"]["url"].split(",")[1]), np.uint8), 0)
+                    w = img.shape[1] // 2
+                    text = cls.habit or ("Left." if img[:, :w].mean() > img[:, w:].mean() else "Right.")
                 data = json.dumps({"choices": [{"message": {"content": text}}]} if code == 200 else {"error": "no such model"}).encode()
                 self.send_response(code)
                 self.send_header("Content-Length", str(len(data)))
@@ -116,7 +123,9 @@ class ServerTests(Base):
         cls.url = f"http://127.0.0.1:{server.server_port}/v1"
         (cls.td / "few").mkdir()
         for k, h in enumerate((120, 120, 40)):
-            cv2.imwrite(str(cls.td / "few" / f"{k}.jpg"), np.random.default_rng(k).integers(0, 255, (h, 160, 3), np.uint8))
+            img = np.random.default_rng(k).integers(0, 255, (h, 160, 3), np.uint8)
+            img[:, :80] //= 3  # bright on the right
+            cv2.imwrite(str(cls.td / "few" / f"{k}.jpg"), img)
 
     def cfg(self, *sets):
         path = self.td / "d.yaml"
@@ -132,9 +141,18 @@ class ServerTests(Base):
         n = len(self.seen)
         path.write_text(path.read_text()[:-30])  # the run was killed while writing the last line
         r = B.describe_images(self.cfg())
-        self.assertEqual((r["new"], len(self.seen) - n), (1, 3))
+        self.assertEqual((r["new"], len(self.seen) - n), (1, 5))  # 3 votes, and the wheels in the picture and its mirror image
         self.assertEqual(len(D.read_attributes(path)), 3)
         self.assertIn("json_schema", self.seen[0]["response_format"]["type"])
+
+    def test_left_or_right_is_checked_with_the_mirror_image(self):
+        client, img = D.Client(self.cfg()["vlm"]), cv2.imread(str(self.td / "few" / "0.jpg"))
+        with mock.patch.object(type(self), "habit", None), mock.patch.object(type(self), "end", "front"):  # the answers always say "nose left"
+            self.assertEqual([client.describe(v)["azimuth"] for v in (img, img[:, ::-1])], [45.0, -45.0])
+            type(self).end = "rear"  # now the far wheel is the front wheel
+            self.assertEqual([client.describe(v)["azimuth"] for v in (img, img[:, ::-1])], [-135.0, 135.0])
+            for type(self).habit in ("left", "I cannot tell", "left or right"):
+                self.assertIsNone(client.describe(img)["azimuth"])
 
     def test_pictures_stay_here_unless_allowed(self):
         with self.assertRaisesRegex(SystemExit, "allow_remote"):

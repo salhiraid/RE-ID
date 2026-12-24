@@ -2,7 +2,7 @@
 
 Code: `internal_dataset/` (`describe.py`, `ask.py`, `link.py`, `synth.py`, and `build` with `labels: photos`). Options: `configs/internal_dataset.yaml`. Skill: `image-dataset`.
 For videos see `docs/INTERNAL_DATASET.md`; a set from photos has the same files and trains with the same command.
-Status: tested on drawn vehicles on a CPU. **No real photo, vision-language model or image generator has been run yet** (section 7).
+Status: the workflow is tested on drawn vehicles, the naming on 48 public car photos with a small model (section 7). **Not run yet: our own photos, the 8B model, any image generator.**
 
 ## 1. The answer in short
 
@@ -62,6 +62,7 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8000
 python -m internal_dataset describe --config /data/photos/v1.yaml
 ```
 Result per image: make, model, production years of that generation, colour, body, visible side, special marks. Unknown stays unknown. Licence plates are neither read nor stored.
+Left or right gets its own short question, asked for the picture and its mirror image. If the two answers do not swap, the side stays unknown (section 7 says why).
 
 **2. Questions.** `ask` writes one HTML page. It opens in any browser and works offline. One vehicle is on the left, up to 8 candidates on the right: click the same vehicle, press Enter.
 ```bash
@@ -135,11 +136,30 @@ A 3D tool is closest to the evidence (3D-LENS, 3D-VITAL): the turned picture com
 
 ## 7. What is verified, and what is not
 
+**Measured on real photos**: 48 public web photos (Stanford Cars, mostly US models up to 2012) with Qwen3-VL-4B, the small version of the recommended model.
+
+| 48 photos | Make right | Model right | Model and year right |
+|---|---|---|---|
+| As they are, one answer | 44 of 47 named | 26 of 47 named | 24 |
+| Shrunk to 96 px on the long side, one answer | 40 of 46 | 24 of 45 | 22 |
+| 96 px, 3 answers, at least 2 agree (`min_agreement: 0.6`, the default) | 40 of 44 | 25 of 42 | 23 |
+| 96 px, 3 answers, all agree (`min_agreement: 0.9`) | 36 of 39 | 17 of 25 | 15 |
+
+- The make is reliable. **The model is wrong in about 4 of 10 photos, also when the answers agree**, because the same mistake is repeated. (A few of these are the same
+  car under the name of another market, such as Hyundai i30 for Elantra Touring; we counted them as wrong.) A click on the name in `ask` removes it;
+  a larger model should do better (98 % with the best cloud model in the Aurora paper), but that is not measured here.
+- A wrong model does harm: two photos of one vehicle with different model names are not joined automatically. So read `model_names` that `ask` prints, and take a larger
+  model if many names are wrong.
+- **Left and right**: asked in the long question, the model said "nose left" for all 32 rear pictures (16 photos and their mirror images), so half were wrong. The short question for
+  the wheel at the far end was right for 31 of 32 rear and 31 of 32 front pictures. The question was chosen on these same photos, so it was
+  tried on 20 other front views together with the mirror check: 18 right, 0 wrong, 2 unknown.
+
 Verified with drawn vehicles (`internal_dataset/tests/test_photos.py`): the whole workflow, several answers per image and "unknown", restart after a stop, no picture to a foreign server,
 contradicting answers, the page in a real browser, unseen models in validation, the check of generated views, and training batches with a limit on generated views.
 
 Not verified:
-- how often a vision-language model names make, model and years right on **our** crops (`ask` measures it: `model_names`). Small, dark or blurred crops will often stay unknown;
+- how often the names are right on **our** crops (`ask` measures it: `model_names`). European models, night and rear views at a distance are not in the test above;
+- `generators.qwen_edit`: only its input and output are tested, with a stand-in for the model;
 - the number of answers needed with real photos;
 - that generated views help. Test it: `data.internal.synthetic_max=0` against `1`, two seeds each;
 - all options marked "(untuned)".
