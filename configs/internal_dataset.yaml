@@ -1,13 +1,16 @@
-# Defaults of `python -m internal_dataset build | calibrate`. Copy it, set source.root and out_dir, keep only what you change.
-# Design and commands: docs/INTERNAL_DATASET.md. Numbers marked (untuned) are starting points.
+# Defaults of `python -m internal_dataset build | describe | ask | synth | calibrate`. Copy it, set source.root and out_dir, keep only what you change.
+# Design and commands: docs/INTERNAL_DATASET.md, for loose photos docs/IMAGE_DATASET.md. Numbers marked (untuned) are starting points.
 source:
   type: kit                 # kit = output of dataset_generator or a track_set (videos/<id>/meta.json) | folder = images only
   root: /path/to/car_dataset
   pattern: null             # folder: regex on the relative path with named groups video, track, frame (any subset),
                             # e.g. '(?P<video>[^/]+)/(?P<track>[^/]+)/(?P<frame>\d+)\.jpg'; null = nothing is known about an image
+                            # also: photo = the picture a crop was cut from, vehicle = the known vehicle, e.g. '(?P<vehicle>[^/]+)/[^/]+\.jpg'
   fps: null                 # folder with frame numbers: frames per second, so that time differences are known
 out_dir: /path/to/internal_reid_v1   # outside git, must be new or empty
-labels: annotation          # annotation = vehicle ids from the annotation | images = no annotation, vehicles are found by the encoder
+labels: annotation          # annotation = vehicle ids from the annotation (or the `vehicle` of source.pattern)
+                            # images = tracks without annotation, vehicles are found by the encoder | photos = loose photos, the answers of `ask`
+work: null                  # folder outside git for `describe` and `ask`: descriptions, features, pages, answers
 
 exclude_splits: []          # eval_split_v1.json of the tracking evaluation: its videos are never used for training
 exclude_videos: []
@@ -44,3 +47,28 @@ select:
   seed: 0
 
 sheets: true                # review pages, look-alikes next to each other
+
+vlm:                        # `describe`: a vision-language model on your own machine, any server with the OpenAI chat API
+  url: http://localhost:8000/v1
+  model: Qwen/Qwen3-VL-8B-Instruct
+  votes: 3                  # every image is asked this often with small changes
+  min_agreement: 0.6        # share of equal answers below which a value is "unknown" (untuned)
+  min_side_px: 64           # no make / model for smaller images: the model would repeat the same guess (untuned)
+  workers: 8
+  timeout_s: 120
+  allow_remote: false       # true = the pictures may go to a server outside your network
+
+photos:                     # labels: photos
+  neighbours: 20            # most similar photos looked at per photo
+  screens: 60               # per page
+  candidates: 8             # per screen
+  repeat: 0.05              # share of screens shown again, to measure the person
+  min_images: 2             # 1 = also vehicles with a single photo (then add views with `synth`)
+  unseen_models: true       # validation gets whole models that training never sees
+
+synth:                      # `synth`: generated views for the train vehicles of out_dir
+  generator: null           # module:function(image, turn, azimuth) -> image or None | folder:<dir> with <dir>/<image name without .jpg>/<turn>.png
+  turns: [-45, 45]          # degrees added to the azimuth of a real image
+  per_vehicle: 2            # generated views kept per vehicle
+  min_real_percentile: 10   # tied to its vehicle at least as well as this percentile of the real photos from another side
+  check_views: false        # true = the model of `vlm` also looks at every generated view: wanted side? still the same car model? (recommended)

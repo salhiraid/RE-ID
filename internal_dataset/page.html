@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>__NAME__</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1c2430;--soft:#5d6877;--line:#d5dae1;--same:#0b7a4b;--unsure:#a86400;--bad:#b3261e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+header{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+header b{font-size:18px}header span{color:var(--soft)}header .grow{flex:1}
+button{font:inherit;padding:8px 16px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);cursor:pointer}
+button.main{background:var(--ink);color:#fff;border-color:var(--ink)}button:focus-visible,.pic:focus-visible{outline:3px solid #3b82f6;outline-offset:2px}
+main{display:grid;grid-template-columns:minmax(220px,440px) 1fr;gap:28px;padding:20px;max-width:1500px;margin:auto}
+h2{font-size:16px;margin:0 0 10px}.row{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
+.pic{position:relative;border:3px solid var(--line);border-radius:8px;background:var(--card);padding:6px;cursor:pointer;min-height:150px;text-align:center;width:100%;color:inherit;font:inherit}
+.pic img{max-width:100%;max-height:190px;display:block;margin:auto}.pic img+img{max-height:90px;margin-top:6px}
+.pic .n{position:absolute;left:6px;top:6px;background:var(--ink);color:#fff;border-radius:4px;padding:0 7px;font-size:13px}
+.pic .s{display:block;margin-top:6px;font-size:14px;color:var(--soft)}
+.same{border-color:var(--same)}.same .s{color:var(--same);font-weight:600}.unsure{border-color:var(--unsure)}.unsure .s{color:var(--unsure);font-weight:600}
+.wrong{border-color:var(--bad)}.wrong .s{color:var(--bad);font-weight:600}
+#name{margin:12px 0 0;width:100%;text-align:left}#name.wrong{color:var(--bad);border-color:var(--bad)}
+.help{color:var(--soft);max-width:72ch;margin:14px 0 0}.done{grid-column:1/-1;text-align:center;padding:60px 0}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+</style></head><body>
+<header><b>Same vehicle?</b><span id="count"></span><span class="grow"></span><button id="back">Back</button><button id="next" class="main">Next (Enter)</button><button id="save">Save answers</button></header>
+<main id="main"></main>
+<script>
+const NAME="__NAME__",DATA=__DATA__,KEY="reid-"+NAME+"-"+DATA.length+"-"+(DATA[0]?DATA[0].anchor[0].uid:"");
+let st;try{st=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+st=st||{at:0,done:{},pick:{},out:{},wrong:{}};
+const keep=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
+const el=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
+const STATES=[["","different"],["same","SAME vehicle"],["unsure","cannot tell"]];
+function show(){
+  const m=document.getElementById("main"),k=st.at,n=Object.keys(st.done).length;m.replaceChildren();
+  document.getElementById("count").textContent=k<DATA.length?`screen ${k+1} of ${DATA.length}, ${n} answered`:`${n} of ${DATA.length} answered`;
+  document.getElementById("next").disabled=k>=DATA.length;document.getElementById("back").disabled=k===0;
+  if(k>=DATA.length){m.append(el("div",{className:"done"},el("h2",{textContent:"All screens answered"}),el("p",{textContent:`Press "Save answers" and put ${NAME}.csv into the folder "answers".`})));return}
+  const d=DATA[k],left=el("section"),right=el("section"),a=el("div",{className:"row"}),b=el("div",{className:"row"});
+  d.anchor.forEach((p,i)=>{const off=(st.out[k]||{})[i],e=el("button",{className:"pic"+(off?" wrong":"")},el("img",{src:p.src,alt:"vehicle"}),el("span",{className:"s",textContent:off?"is another vehicle":""}));
+    if(i)e.onclick=()=>{(st.out[k]=st.out[k]||{})[i]=!off;keep();show()};else e.style.cursor="default";a.append(e)});
+  left.append(el("h2",{textContent:"This vehicle"}),a);
+  if(d.name){const w=st.wrong[k];const e=el("button",{id:"name",className:w?"wrong":"",textContent:d.name+(w?"  - wrong":"")});e.onclick=()=>{st.wrong[k]=!w;keep();show()};left.append(e)}
+  left.append(el("p",{className:"help",textContent:"Click every picture on the right that shows the SAME vehicle, not only the same model. Compare wheels, lights, stickers, damage, roof and windows. Click twice if you cannot tell."
+    +(d.anchor.length>1?" Click a picture on this side if it is not the vehicle of the first one.":"")+(d.name?" Click the name if make, model or years are wrong.":"")+" Keys: 1-9, Enter, Backspace."}));
+  d.pairs.forEach((p,i)=>{const s=(st.pick[k]||{})[i]||0,e=el("button",{className:"pic "+STATES[s][0]},el("span",{className:"n",textContent:i+1}),el("img",{src:p.src,alt:"candidate "+(i+1)}));
+    p.more.forEach(x=>e.append(el("img",{src:x,alt:"same candidate"})));e.append(el("span",{className:"s",textContent:STATES[s][1]}));e.onclick=()=>pick(i);b.append(e)});
+  right.append(el("h2",{textContent:"Which of these are the same vehicle?"}),b);m.append(left,right);
+}
+function pick(i){const k=st.at;if(k>=DATA.length||i>=DATA[k].pairs.length)return;const o=st.pick[k]=st.pick[k]||{};o[i]=((o[i]||0)+1)%3;keep();show()}
+function next(){if(st.at<DATA.length){st.done[st.at]=1;st.at++;keep();show()}}
+function back(){if(st.at>0){st.at--;keep();show()}}
+function csv(){const q=s=>'"'+String(s).replace(/"/g,'""')+'"',rows=["uid_a,uid_b,answer"];
+  DATA.forEach((d,k)=>{if(!st.done[k])return;
+    d.pairs.forEach((p,i)=>rows.push([q(p.from),q(p.uid),["different","same","unsure"][(st.pick[k]||{})[i]||0]].join()));
+    d.anchor.forEach((p,i)=>{if(i&&(st.out[k]||{})[i])rows.push([q(d.anchor[0].uid),q(p.uid),"different"].join())});
+    if(d.name)rows.push([q(d.anchor[0].uid),q("#model"),st.wrong[k]?"wrong":"right"].join())});
+  return rows.join("\n")+"\n"}
+document.getElementById("next").onclick=next;document.getElementById("back").onclick=back;
+document.getElementById("save").onclick=()=>{const a=el("a",{href:URL.createObjectURL(new Blob([csv()],{type:"text/csv"})),download:NAME+".csv"});a.click();URL.revokeObjectURL(a.href)};
+document.addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==="Enter"){e.preventDefault();next()}else if(e.key==="Backspace"){e.preventDefault();back()}else if(/^[1-9]$/.test(e.key))pick(+e.key-1)});
+show();
+</script></body></html>

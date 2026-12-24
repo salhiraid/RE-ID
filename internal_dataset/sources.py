@@ -79,7 +79,8 @@ def load_kit(root) -> list[Crop]:
 
 
 def load_folder(root, pattern: str | None = None, fps: float | None = None) -> list[Crop]:
-    """Every image under root. pattern: regex on the relative posix path with any of the named groups video, track, frame.
+    """Every image under root. pattern: regex on the relative posix path with any of the named groups video, track, frame, photo (the picture a
+    crop was cut from) and vehicle (the vehicle is known, e.g. one folder per vehicle: then use labels: annotation).
     Without a pattern nothing is guessed from the names: every image is its own node and no two images are known to be different."""
     root, rx, out, missed = Path(root), re.compile(pattern) if pattern else None, [], 0
     for p in sorted(q for q in root.rglob("*") if q.suffix.lower() in IMAGE_EXT):
@@ -90,7 +91,9 @@ def load_folder(root, pattern: str | None = None, fps: float | None = None) -> l
             missed += m is None
             g = m.groupdict() if m else {}
         frame = int(g["frame"]) if g.get("frame") else None
-        out.append(Crop(uid=rel, path=p, video=g.get("video") or "unknown", track=g.get("track"), frame=frame,
+        if g.get("photo"):  # vehicles cut out of one photo are different vehicles, like those of one video frame
+            g["video"], frame = f"photo {g['photo']}", 0
+        out.append(Crop(uid=rel, path=p, video=g.get("video") or "unknown", track=g.get("track"), frame=frame, vehicle=g.get("vehicle"),
                         time_s=frame / fps if frame is not None and fps else None))
     if not out:
         raise SystemExit(f"{root}: no image found")

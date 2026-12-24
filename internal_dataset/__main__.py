@@ -1,4 +1,4 @@
-"""python -m internal_dataset build | calibrate | probe  (docs/INTERNAL_DATASET.md)"""
+"""python -m internal_dataset build | describe | ask | synth | calibrate | probe  (docs/INTERNAL_DATASET.md, loose photos: docs/IMAGE_DATASET.md)"""
 from __future__ import annotations
 
 import argparse
@@ -75,7 +75,10 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="write the training set")
     c = sub.add_parser("calibrate", help="on annotated crops: thresholds and view estimator for the image-only mode")
-    for p in (b, c):
+    d = sub.add_parser("describe", help="make, model, years, colour and side of every image, from a vision-language model on your machine")
+    q = sub.add_parser("ask", help="loose photos: write the next page of questions for a person")
+    y = sub.add_parser("synth", help="add generated views to a finished set, checked one by one")
+    for p in (b, c, d, q, y):
         p.add_argument("--config", required=True)
         p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     c.add_argument("--out", required=True, type=Path, help="calibration .npz")
@@ -90,10 +93,15 @@ def main(argv=None) -> int:
     if a.cmd == "probe":
         report = run_probe(a)
     else:
-        from .build import build, calibrate
+        from . import build as B
 
         cfg = load_config(a.config, a.set)
-        report = build(cfg) if a.cmd == "build" else calibrate(cfg, a.out)
+        if a.cmd == "synth":
+            from .synth import synth
+
+            report = synth(cfg)
+        else:
+            report = B.calibrate(cfg, a.out) if a.cmd == "calibrate" else {"build": B.build, "describe": B.describe_images, "ask": B.ask}[a.cmd](cfg)
     print(json.dumps(report, indent=1))
     return 0
 

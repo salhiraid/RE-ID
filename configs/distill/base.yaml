@@ -30,6 +30,8 @@ data:
     p: 12                   # internal vehicles per batch, train.k images each (added to the p x k VeRi images)
     team: 3                 # look-alikes of one video put together in a batch
     occlude_prob: 0.3       # part of the vehicle covered by another vehicle of the same video
+    synthetic_max: 1        # generated views (internal_dataset synth) per vehicle in a batch, of train.k images; 0 = never use them
+    synthetic_from: 10      # epoch from which they are used: first learn from real photos (untuned)
 
 teacher:
   weights: null             # FastReID SBS R50-ibn VeRi checkpoint; default: env REID_WEIGHTS

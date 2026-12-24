@@ -1,6 +1,9 @@
-"""Build the internal training set, with annotation or from images alone. See docs/INTERNAL_DATASET.md for the design and the commands.
+"""Build the internal training set: with annotation, from tracks without annotation, or from loose photos. See docs/INTERNAL_DATASET.md and
+docs/IMAGE_DATASET.md for the design and the commands.
 
     build(cfg)      crops -> vehicles -> a few different views each -> colour / type / look-alike groups -> small balanced selection -> files
+    describe(cfg)   make, model, years, colour, side of every image from a vision-language model on your machine (describe.py)
+    ask(cfg)        loose photos: a page with questions for a person; the answers make the identities (ask.py, link.py)
     calibrate(cfg)  on ANNOTATED crops: the thresholds and the view estimator that the image-only mode needs, with their measured quality
 
 Output of build, in out_dir (outside git): images/*.jpg (no padding), crops.csv, vehicles.csv (the file a person corrects: columns keep,
@@ -9,6 +12,7 @@ merge_into, gid, colour), sheets/*.jpg to review it, summary.json, build_config.
 from __future__ import annotations
 
 import csv
+import hashlib
 import importlib
 import json
 import logging
@@ -22,16 +26,19 @@ import yaml
 
 from dataset_generator.pipeline import check_out_dir
 
+from . import ask as Q
 from . import attributes as A
+from . import describe as D
 from . import groups as G
+from . import link as L
 from . import views as V
 from .sheets import write_sheets
 from .sources import load_folder, load_kit, read_crop
 
 log = logging.getLogger("internal_dataset")
-CROP_FIELDS = ["file", "split", "pid", "video", "frame", "time_s", "view", "azimuth", "dist_m", "box_w", "box_h", "occluded", "uid"]
-VEHICLE_FIELDS = ["pid", "keep", "merge_into", "gid", "colour", "colour_conf", "type", "type_conf", "rel_size", "split", "video", "site",
-                  "vehicle", "label_source", "n_crops", "n_views", "azimuth_span", "lookalikes_in_video", "note"]
+CROP_FIELDS = ["file", "split", "pid", "video", "frame", "time_s", "view", "azimuth", "dist_m", "box_w", "box_h", "occluded", "synthetic", "uid"]
+VEHICLE_FIELDS = ["pid", "keep", "merge_into", "gid", "name", "make", "model", "years", "model_agreement", "colour", "colour_conf", "type", "type_conf", "rel_size",
+                  "split", "video", "site", "vehicle", "label_source", "n_crops", "n_views", "azimuth_span", "lookalikes_in_video", "note"]
 
 
 # ---- helpers ------------------------------------------------------------------------------------------------------------
@@ -140,6 +147,74 @@ def certain_only(vehicles: dict, picked: dict, gid: dict) -> set:
     return keep
 
 
+# ---- loose photos -------------------------------------------------------------------------------------------------------
+
+def work_dir(cfg: dict) -> Path:
+    if not cfg.get("work"):
+        raise SystemExit("set `work` in the config: a folder outside git for the descriptions, the pages and the answers")
+    check_out_dir(Path(cfg["work"]).resolve())
+    return Path(cfg["work"])
+
+
+def load_photos(cfg: dict) -> tuple[L.Photos, dict]:
+    """The photos with their features (kept in <work>/features.npz) and descriptions. Files that are exact copies of another are left out."""
+    work, seen, crops = work_dir(cfg), set(), []
+    for c in load_source(cfg):
+        key = hashlib.md5(c.path.read_bytes()).digest()
+        if key not in seen and min(read_crop(c).shape[:2]) >= cfg["views"]["min_side_px"]:
+            seen.add(key)
+            crops.append(c)
+    if len(crops) < 2:
+        raise SystemExit(f"only {len(crops)} different photos of at least {cfg['views']['min_side_px']} px")
+    store = work / "features.npz"
+    if store.is_file():
+        d = np.load(store)
+        if str(d["encoder"]) == cfg["encoder"]:
+            known = dict(zip(d["uid"].tolist(), d["feat"]))
+            for c in crops:
+                c.feat = known.get(c.uid)
+    if any(c.feat is None for c in crops):
+        embed(crops, load_encoder(cfg["encoder"]), cfg["batch"])
+        work.mkdir(parents=True, exist_ok=True)
+        np.savez(store, encoder=cfg["encoder"], uid=np.array([c.uid for c in crops]), feat=np.stack([c.feat for c in crops]))
+    attributes = D.read_attributes(work / "attributes.jsonl")
+    if not any(c.uid in attributes for c in crops):
+        log.warning("no descriptions in %s: run `describe` first, else model, years and visible side are unknown and many more questions are needed", work)
+    return L.Photos(crops, attributes, cfg["photos"]["neighbours"]), attributes
+
+
+def describe_images(cfg: dict) -> dict:
+    """All loose photos; of a video 3 crops per vehicle (or track) are enough for its make and model."""
+    crops = load_source(cfg)
+    linked = by_key([c for c in crops if c.vehicle or c.track], lambda c: (c.video, c.vehicle or c.track))
+    crops = [c for c in crops if not (c.vehicle or c.track)]
+    for cs in linked.values():
+        big = sorted(cs, key=lambda c: (bool(c.occluded), -min(c.size) if c.size else 0))[: max(3, len(cs) // 2)]
+        crops += thin(big, 3)
+    return D.run(crops, read_crop, cfg["vlm"], work_dir(cfg) / "attributes.jsonl")
+
+
+def ask(cfg: dict) -> dict:
+    photos, attributes = load_photos(cfg)
+    return Q.ask(photos, attributes, work_dir(cfg), cfg, read_crop)[0]
+
+
+def split_unproven(names, gid: dict, different) -> dict:
+    """{name: "set0" | "set1" | ...}. Look-alikes that nobody told apart may be one car: they get different sets, and only vehicles of one set are ever
+    compared as different vehicles (batches and metrics work inside one `video`, here one set)."""
+    out = {}
+    for team in by_key(names, lambda n: gid[n]).values():
+        sets: list = []
+        for n in team:
+            home = next((s for s in sets if all(different(n, m) for m in s)), None)
+            if home is None:
+                sets.append(home := [])
+            home.append(n)
+        for k, s in enumerate(sorted(sets, key=len, reverse=True)):
+            out.update({n: f"set{k}" for n in s})
+    return out
+
+
 def estimate_azimuths(crops, view_probe) -> int:
     """Azimuth from the encoder feature for crops without a road position (weights from calibrate). Returns how many were filled."""
     todo = [c for c in crops if c.azimuth is None and c.feat is not None]
@@ -159,8 +234,8 @@ def load_calibration(path) -> dict:
 
 # ---- the build -----------------------------------------------------------------------------------------------------------
 
-def describe(vehicles: dict, probe) -> dict:
-    """{name: {colour (8,), type (9,) or None, size}} from the chosen views of every vehicle."""
+def describe(vehicles: dict, probe, attrs: dict) -> dict:
+    """{name: {colour (8,), type (9,) or None, size, attr}} from the chosen views of every vehicle; attrs: {name: voted description} or {}."""
     sizes, out = A.relative_sizes([c for cs in vehicles.values() for c in cs]), {}
     mono = {v: A.is_monochrome([read_crop(c) for c in random.Random(0).sample(cs, min(30, len(cs)))])
             for v, cs in by_key([c for cs in vehicles.values() for c in cs], lambda c: c.video).items()}
@@ -178,39 +253,81 @@ def describe(vehicles: dict, probe) -> dict:
             if not mono[cs[0].video]:
                 colour = colour * A.predict_linear(probe["colour"], x).mean(0)
                 colour /= colour.sum()
-        size = [sizes[c.uid] for c in cs if c.uid in sizes]
-        out[name] = {"colour": colour, "type": kind, "size": float(np.median(size)) if size else None}
+        size, attr = [sizes[c.uid] for c in cs if c.uid in sizes], attrs.get(name, {})
+        if attr.get("colour"):
+            colour = L.colour_of(attr, colour)
+        out[name] = {"colour": colour, "type": kind, "size": float(np.median(size)) if size else None, "attr": attr}
     return out
 
 
 def lookalike_groups(vehicles: dict, info: dict, g: dict, cos: float) -> dict:
-    """{name: group number}: vehicles that the encoder cannot tell apart and whose colour and size do not contradict each other."""
+    """{name: group number}: vehicles that the encoder cannot tell apart and whose colour, size and model do not contradict each other, plus the
+    vehicles with the same known model, years and colour."""
     names = list(vehicles)
     colour = np.stack([info[n]["colour"] for n in names])
 
     def allowed(i, j):
         a, b = info[names[i]]["size"], info[names[j]]["size"]
-        return A.compatible(colour[i], colour[j])[0, 0] >= g["colour_min"] and (a is None or b is None or max(a, b) / min(a, b) <= g["size_ratio_max"])
+        return (A.compatible(colour[i], colour[j])[0, 0] >= g["colour_min"] and (a is None or b is None or max(a, b) / min(a, b) <= g["size_ratio_max"])
+                and D.same_model(info[names[i]]["attr"], info[names[j]]["attr"]) is not False)
 
-    return dict(zip(names, (int(v) for v in G.cluster(mean_feats(list(vehicles.values())), cos, None, allowed))))
+    attr = [info[n]["attr"] for n in names]
+    model = [D.model_key(a) for a in attr]
+    label = [int(v) for v in G.cluster(mean_feats(list(vehicles.values())), cos, None, allowed, tag=model)]
+    twins = by_key([i for i, m in enumerate(model) if m], lambda i: (model[i], int(colour[i].argmax())))
+    links = [(label[i], label[j]) for ix in twins.values() for a, i in enumerate(ix) for j in ix[a + 1:] if D.same_model(attr[i], attr[j])]
+    return dict(zip(names, _merge(label, links)))
 
 
-def choose(vehicles: dict, info: dict, gid: dict, s: dict, per_vehicle: int) -> dict:
-    """{name: split}. Whole videos (whole sites when known) go to train or val. Inside a split the picks go round the (video, colour) cells, best
-    vehicle first, and a picked vehicle brings its look-alikes of the same video along: those pairs are what a swap confuses."""
+def _merge(label: list, links) -> list:
+    """Labels after joining the linked ones."""
+    parent = {v: v for v in label}
+
+    def find(v):
+        while parent[v] != v:
+            v = parent[v]
+        return v
+
+    for a, b in links:
+        parent[find(a)] = find(b)
+    return [find(v) for v in label]
+
+
+def model_places(info: dict, gid: dict) -> dict:
+    """{name: number}: vehicles of one model (or one look-alike group) belong together, so that validation has only models that training never saw.
+    Published models lose up to 30 % mAP on unseen vehicle types (docs/IMAGE_DATASET.md): a split that hides this looks better than it is."""
+    names = list(gid)
+    label, first = [gid[n] for n in names], {}
+    links = []
+    for n in names:
+        if key := D.model_key(info[n]["attr"]):
+            links.append((gid[n], first.setdefault(key, gid[n])))
+    place = _merge(label, links)
+    named = {p for n, p in zip(names, place) if D.model_key(info[n]["attr"])}
+    if named:
+        place = [p if p in named else -1 for p in place]  # a vehicle of unknown model may be a model of the other split: it can only train
+    return dict(zip(names, place))
+
+
+def choose(vehicles: dict, info: dict, gid: dict, s: dict, per_vehicle: int, place: dict | None = None) -> dict:
+    """{name: split}. Whole videos (whole sites when known; `place` for loose photos) go to train or val. Inside a split the picks go round the
+    (video, colour) cells, best vehicle first, and a picked vehicle brings its look-alikes of the same video along: those pairs are what a swap confuses."""
     video = {n: cs[0].video for n, cs in vehicles.items()}
-    place = {n: cs[0].site or cs[0].video for n, cs in vehicles.items()}
-    rng = random.Random(s["seed"])
-    places = sorted(set(place.values()))
+    photos, max_per_video = place is not None, s["max_per_video"] if place is None else len(vehicles)
+    place = place or {n: cs[0].site or cs[0].video for n, cs in vehicles.items()}
+    rng, count = random.Random(s["seed"]), Counter(place.values())
+    places = sorted(p for p in count if p != -1)
     rng.shuffle(places)
-    count, val, n_val = Counter(place.values()), set(), 0
-    for p in places[:-1]:  # one place always stays in train
+    val, n_val, small = set(), 0, [p for p in places if count[p] <= 1.5 * s["val_frac"] * len(vehicles)]
+    if photos:  # a common model alone can be half of the photos
+        places = [*small, *sorted(set(places) - set(small), key=lambda p: count[p])]
+    for p in places if -1 in count else places[:-1]:  # something always stays in train
         if n_val >= s["val_frac"] * len(vehicles):
             break
         val.add(p)
         n_val += count[p]
     if not val and s["val_frac"] > 0:
-        log.warning("only one video / site: no validation split, train with VeRi validation or add videos")
+        log.warning("only one video / site / model: no validation split, train with VeRi validation or add data")
     mates = by_key(vehicles, lambda n: (video[n], gid[n]))
 
     def score(n):
@@ -234,7 +351,7 @@ def choose(vehicles: dict, info: dict, gid: dict, s: dict, per_vehicle: int) -> 
                 first = cells[cell].pop(0)
                 team = sorted(mates[(video[first], gid[first])], key=lambda n: (n != first, -value[n], n))[:4]
                 for n in team:
-                    if n not in out and taken < limit and used[video[n]] < s["max_per_video"]:
+                    if n not in out and taken < limit and used[video[n]] < max_per_video:
                         out[n] = split
                         used[video[n]] += 1
                         taken += 1
@@ -246,9 +363,14 @@ def build(cfg: dict) -> dict:
     check_out_dir(out)
     if out.is_dir() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty; choose a new out_dir (vehicles.csv may hold corrections made by hand)")
-    if cfg["labels"] not in ("annotation", "images"):
-        raise SystemExit(f"labels must be annotation or images, got {cfg['labels']!r}")
-    v, crops, encode = cfg["views"], load_source(cfg), load_encoder(cfg["encoder"])
+    if cfg["labels"] not in ("annotation", "images", "photos"):
+        raise SystemExit(f"labels must be annotation, images or photos, got {cfg['labels']!r}")
+    v, encode, joined = cfg["views"], load_encoder(cfg["encoder"]), None
+    if cfg["labels"] == "photos":
+        photos, attributes = load_photos(cfg)
+        crops = photos.crops
+    else:
+        crops, attributes = load_source(cfg), D.read_attributes(Path(cfg["work"]) / "attributes.jsonl") if cfg.get("work") else {}
     truth = {c.uid: c.vehicle for c in crops if c.vehicle is not None}
     cal = load_calibration(cfg["calibration"]) if cfg.get("calibration") else None
     probe = dict(np.load(cfg["probe"])) if cfg.get("probe") else None
@@ -258,7 +380,12 @@ def build(cfg: dict) -> dict:
         if not labelled:
             raise SystemExit("no crop has an annotated vehicle; use labels: images")
         V.set_azimuths(labelled, v["heading_window_s"], v["min_speed_mps"])
+        V.described_azimuths(labelled, attributes)
         vehicles = by_key(labelled, lambda c: c.vehicle)
+    elif cfg["labels"] == "photos":
+        answers = L.read_answers(work_dir(cfg) / "answers")[0]
+        joined = L.Vehicles(photos, answers, cfg["groups"]["target_precision"])
+        vehicles = {str(a): [crops[i] for i in sorted(m)] for a, m in joined.members.items() if a not in joined.conflicts}
     else:
         if cal is None:
             raise SystemExit("labels: images needs `calibration`: run `python -m internal_dataset calibrate` on annotated videos first, so that the "
@@ -278,10 +405,11 @@ def build(cfg: dict) -> dict:
                 cs = [c for c in cs if c.feat is not None]
                 estimate_azimuths(cs, cal.get("view_probe"))
             few = V.select_views(cs, v["per_vehicle"], v["min_dist"], v["max_occluded"])
-            if len(few) >= v["min_crops"]:
+            if len(few) >= least:
                 picked[name] = few
 
-    if cfg["labels"] == "annotation":
+    least = v["min_crops"] if joined is None else cfg["photos"]["min_images"]
+    if cfg["labels"] in ("annotation", "photos"):
         pick(vehicles)
     else:
         for _, cs in sorted(by_key(crops, lambda c: c.video).items()):  # one video at a time: a vehicle is only followed inside a video
@@ -295,15 +423,30 @@ def build(cfg: dict) -> dict:
         log.info("image-only labels: %d crops -> %d vehicles", len(crops), len(vehicles))
     n_all = len(vehicles)
     if len(picked) < 2:
-        raise SystemExit(f"only {len(picked)} of {n_all} vehicles have {v['min_crops']} different views; lower views.min_crops / views.min_dist")
-    log.info("%d vehicles, %d with at least %d different views", n_all, len(picked), v["min_crops"])
+        raise SystemExit(f"only {len(picked)} of {n_all} vehicles have {least} different views; "
+                         + ("lower views.min_crops / views.min_dist" if joined is None else "answer more pages (`ask`), or set photos.min_images: 1"))
+    log.info("%d vehicles, %d with at least %d different views", n_all, len(picked), least)
     embed([c for cs in picked.values() for c in cs], encode, cfg["batch"])
 
-    info, g = describe(picked, probe), cfg["groups"]
+    attrs = {}
+    for n in picked:
+        known = [attributes[c.uid] for c in vehicles[n] if c.uid in attributes]
+        if known:
+            attrs[n] = D.vote(known, cfg["vlm"]["min_agreement"])
+    if joined is not None:
+        for c in crops:
+            c.video, c.frame = "photos", None
+    info, g = describe(picked, probe, attrs), cfg["groups"]
     cos = g["lookalike_cos"]
     if cos is None:
-        parts, owner = halves(list(picked.values()))
-        cos = cal["lookalike_cos"] if cal else G.lookalike_threshold(mean_feats(parts), owner)
+        if joined is None:
+            parts, owner = halves(list(picked.values()))
+        else:
+            parts, owner = [[c] for cs in picked.values() for c in cs], [n for n, cs in picked.items() for _ in cs]
+        if joined is not None and max(len(cs) for cs in picked.values()) < 2:
+            cos = 1.0  # no vehicle has two photos: only the names group them
+        else:
+            cos = cal["lookalike_cos"] if cal else G.lookalike_threshold(mean_feats(parts), owner)
     gid = lookalike_groups(picked, info, g, cos)
     summary = {"labels": cfg["labels"], "encoder": cfg["encoder"], "lookalike_cos": round(float(cos), 4), "vehicles_found": n_all,
                "vehicles_with_enough_views": len(picked)}
@@ -311,8 +454,18 @@ def build(cfg: dict) -> dict:
         keep = certain_only(vehicles, picked, gid)
         summary["dropped_maybe_same_as_another"] = len(picked) - len(keep)
         picked = {n: cs for n, cs in picked.items() if n in keep}
-    split = choose(picked, info, gid, cfg["select"], v["per_vehicle"])
-    if cfg["labels"] == "images" and truth:
+    place = None
+    if joined is not None:
+        place = model_places(info, gid) if cfg["photos"]["unseen_models"] else gid
+        order = sorted(picked, key=lambda n: (-len(picked[n]), n))
+        home = split_unproven(order, gid, lambda n, m: joined.different(int(n), int(m)))
+        for n, cs in picked.items():
+            for c in cs:
+                c.video = home[n]
+        summary.update(contradicting_vehicles=len(joined.conflicts), joined_without_a_person=joined.joined_alone,
+                       lookalikes_nobody_told_apart=sum(h != "set0" for h in home.values()), with_model=sum(bool(a.get("model")) for a in attrs.values()))
+    split = choose(picked, info, gid, cfg["select"], v["per_vehicle"], place)
+    if cfg["labels"] in ("images", "photos") and truth:
         rows = [(name, truth.get(c.uid)) for name, cs in vehicles.items() for c in cs]
         ids = {n: i for i, n in enumerate(vehicles)}
         summary["checked_against_annotation"] = G.pair_scores([ids[n] for n, _ in rows], [t for _, t in rows])
@@ -339,10 +492,12 @@ def export(out: Path, vehicles: dict, info: dict, gid: dict, split: dict, cfg: d
             if not cv2.imwrite(str(out / file), read_crop(c), [cv2.IMWRITE_JPEG_QUALITY, 95]):
                 raise RuntimeError(f"cannot write {out / file}")
             crop_rows.append(dict(zip(CROP_FIELDS, (file, split[n], pid, c.video, "" if c.frame is None else c.frame, _r(c.time_s, 3), c.view, _r(c.azimuth, 1),
-                                                    _r(c.dist), _r(c.size[0], 1), _r(c.size[1], 1), "" if c.occluded is None else int(c.occluded), c.uid))))
-        known = i["colour"].max() >= 0.4
+                                                    _r(c.dist), _r(c.size[0], 1), _r(c.size[1], 1), "" if c.occluded is None else int(c.occluded), 0, c.uid))))
+        known, a = i["colour"].max() >= 0.4, i["attr"]
+        shown = {**a, "colour": A.COLOURS[i["colour"].argmax()] if known else None}
         vehicle_rows.append(dict(zip(VEHICLE_FIELDS, (
-            pid, 1, "", gid[n], A.COLOURS[i["colour"].argmax()] if known else "unknown", _r(i["colour"].max()),
+            pid, 1, "", gid[n], f"{D.label(shown)}_{pid:04d}", a.get("make") or "", a.get("model") or "", "-".join(map(str, a["years"])) if a.get("years") else "",
+            _r(a["model_agreement"]) if a.get("model") else "", A.COLOURS[i["colour"].argmax()] if known else "unknown", _r(i["colour"].max()),
             "" if i["type"] is None else A.VERI_TYPES[i["type"].argmax()], "" if i["type"] is None else _r(i["type"].max()), _r(i["size"]),
             split[n], video[n], cs[0].site or "", n, cfg["labels"], len(cs), len({c.view for c in cs} - {"unknown"}), _r(V.azimuth_span(cs), 0),
             team[(video[n], gid[n])] - 1, ""))))
@@ -355,6 +510,7 @@ def export(out: Path, vehicles: dict, info: dict, gid: dict, split: dict, cfg: d
     tr = [r for r in vehicle_rows if r["split"] == "train"]
     return {"vehicles": len(names), "crops": len(crop_rows), "train_vehicles": len(tr), "val_vehicles": len(names) - len(tr),
             "videos": len(set(video.values())), "with_lookalike_in_video": sum(r["lookalikes_in_video"] > 0 for r in vehicle_rows),
+            "models": dict(Counter(f"{r['make']} {r['model']}" for r in vehicle_rows if r["model"]).most_common(15)),
             "colours": dict(Counter(r["colour"] for r in vehicle_rows)), "views": dict(Counter(r["view"] for r in crop_rows)),
             "median_azimuth_span": float(np.median([r["azimuth_span"] for r in vehicle_rows])), "sheets": n_sheets}
 

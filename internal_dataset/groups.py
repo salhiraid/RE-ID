@@ -107,13 +107,15 @@ def edges(x, k: int = 30, min_cos: float = 0.0, chunk: int = 2048, within=None):
     return i[order], j[order], s[order]
 
 
-def cluster(x, threshold: float, cannot=None, allowed=None, k: int = 30, pairs=None) -> np.ndarray:
+def cluster(x, threshold: float, cannot=None, allowed=None, k: int = 30, pairs=None, tag=None) -> np.ndarray:
     """Cluster label per node. Pairs are visited from the most similar down; two clusters are joined when the cosine of their mean features is
-    still >= threshold and no pair between them is forbidden. cannot: {node: set of nodes}; allowed(i, j) -> bool for a candidate pair."""
+    still >= threshold and no pair between them is forbidden. cannot: {node: set of nodes}; allowed(i, j) -> bool for a candidate pair.
+    tag: something per node that is one and the same in a cluster (None = unknown, goes with all)."""
     x, n = unit(x), len(x)
     parent, total, members = np.arange(n), x.astype(np.float64).copy(), {i: [i] for i in range(n)}
     cannot = cannot or {}
     banned = {i: set(cannot.get(i, ())) for i in range(n)}
+    tag = list(tag) if tag is not None else [None] * n
 
     def find(i):
         while parent[i] != i:
@@ -129,15 +131,25 @@ def cluster(x, threshold: float, cannot=None, allowed=None, k: int = 30, pairs=N
             continue
         if len(members[a]) < len(members[b]):
             a, b = b, a
+        if None not in (tag[a], tag[b]) and tag[a] != tag[b]:
+            continue
         if any(m in banned[a] for m in members[b]) or (unit(total[a]) * unit(total[b])).sum() < threshold:
             continue
         parent[b] = a
         total[a] += total[b]
         members[a] += members.pop(b)
         banned[a] |= banned.pop(b)
+        tag[a] = tag[b] if tag[a] is None else tag[a]
     roots = [find(i) for i in range(n)]
     number = {r: c for c, r in enumerate(dict.fromkeys(roots))}
     return np.array([number[r] for r in roots])
+
+
+def side_means(x, side) -> dict:
+    """{side: mean feature of the images that show it}, closer to the mean of all where a side has few images. An encoder puts two different cars seen
+    from the front closer than the front and the rear of one car; without the mean of the side, images of different sides can be compared."""
+    x, side = np.asarray(x), np.asarray(side)
+    return {int(s): (x[side == s].sum(0) + 5 * x.mean(0)) / ((side == s).sum() + 5) for s in np.unique(side)}
 
 
 def same_frame(nodes) -> dict:

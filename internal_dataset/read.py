@@ -7,7 +7,8 @@ from pathlib import Path
 
 def read_dataset(root, split: str) -> list[dict]:
     """The crops of one split after the corrections in vehicles.csv: keep = 0 drops a vehicle, merge_into = <pid> joins two that are one vehicle.
-    Rows: path, pid, gid, video, view, frame (or None), box_w, box_h."""
+    Rows: path, pid, gid, video, view, azimuth (or None), frame (or None), box_w, box_h, synthetic (a generated view: never part of val, gone when its
+    file was deleted)."""
     root = Path(root)
     with open(root / "vehicles.csv", newline="", encoding="utf-8") as f:
         info = {int(r["pid"]): r for r in csv.DictReader(f)}
@@ -28,7 +29,11 @@ def read_dataset(root, split: str) -> list[dict]:
             pid = int(r["pid"])
             if r["split"] != split or info[pid]["keep"].strip() == "0" or info[final(pid)]["keep"].strip() == "0":
                 continue
+            synthetic = r.get("synthetic") == "1"
+            if synthetic and (split != "train" or not (root / r["file"]).is_file()):  # a person deletes the file of a wrong view
+                continue
             pid = final(pid)
             out.append({"path": root / r["file"], "pid": pid, "gid": int(info[pid]["gid"]), "video": r["video"], "view": r["view"],
-                        "frame": int(r["frame"]) if r["frame"] else None, "box_w": float(r["box_w"]), "box_h": float(r["box_h"])})
+                        "frame": int(r["frame"]) if r["frame"] else None, "box_w": float(r["box_w"]), "box_h": float(r["box_h"]),
+                        "azimuth": float(r["azimuth"]) if r.get("azimuth") else None, "synthetic": synthetic})
     return out

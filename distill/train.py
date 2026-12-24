@@ -73,7 +73,7 @@ OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / bu
 ENUMS = {"student.source": ("auto", "torchreid", "timm", "torchvision"), "train.optimizer": ("sgd", "adamw"),
          "loss.embed_kind": ("cosine", "l2"), "loss.relation_kind": ("kl", "mse"), "loss.smoothing": ("fastreid", "torch"), "data.label_order": ("string", "numeric"),
          "eval.select": SELECT}
-MINIMA = {"data.internal.p": 2, "data.internal.team": 1, "data.internal.occlude_prob": 0,
+MINIMA = {"data.internal.p": 2, "data.internal.team": 1, "data.internal.occlude_prob": 0, "data.internal.synthetic_max": 0, "data.internal.synthetic_from": 0,
           "seed": 0, "data.num_workers": 0, "teacher.sanity_images": 0, "teacher.sanity_min_acc": 0, "train.p": 2, "train.k": 1,
           "train.epochs": 1, "train.batches_per_epoch": 1, "train.lr": 0, "train.momentum": 0, "train.weight_decay": 0,
           "train.warmup_epochs": 0, "train.warmup_start_factor": 0, "train.min_lr": 0, "train.grad_clip": 0, "student.cls_scale": 0, "student.internal_scale": 0,
@@ -439,7 +439,7 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
     sampler = PKBatchSampler(train_ds.labels, t["p"], t["k"], cfg["seed"], t["batches_per_epoch"])
     data = train_ds
     if ours is not None:
-        sampler = MixedSampler(sampler, LookalikeSampler(ours, ic["p"], t["k"], ic["team"], cfg["seed"]), len(train_ds))
+        sampler = MixedSampler(sampler, LookalikeSampler(ours, ic["p"], t["k"], ic["team"], cfg["seed"], ic["synthetic_max"], ic["synthetic_from"]), len(train_ds))
         data = ConcatDataset([train_ds, ours])
     bpe = len(sampler)
     gen = torch.Generator()

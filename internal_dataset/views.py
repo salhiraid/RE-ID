@@ -78,6 +78,14 @@ def set_azimuths(crops, window_s: float = 0.5, min_speed: float = 1.0) -> dict:
     return cams
 
 
+def described_azimuths(crops, attributes: dict) -> None:
+    """Crops without a measured angle take the side that `describe` saw, in steps of 45 degrees."""
+    for c in crops:
+        az = attributes.get(c.uid, {}).get("azimuth")
+        if c.azimuth is None and az is not None:
+            c.azimuth, c.view = float(az), sector(float(az))
+
+
 def quality(c) -> float:
     """Larger is better: resolution in octaves above 32 px, minus one octave when occluded."""
     return (np.log2(max(min(c.size), 1.0) / 32.0) if c.size else 0.0) - (1.0 if c.occluded else 0.0)

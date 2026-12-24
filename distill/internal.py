@@ -68,10 +68,12 @@ class InternalDataset(Dataset):
 
 class LookalikeSampler:
     """Batches of p vehicles x k images. The first vehicle of a team comes from a shuffled queue over all vehicles, the others of the team are its
-    look-alikes in the same video, else other vehicles of the same video. Endless; seeded by (seed, epoch)."""
+    look-alikes in the same video, else other vehicles of the same video. Endless; seeded by (seed, epoch).
+    At most synthetic_max of the k images are generated views (a vehicle with a single real photo may use k - 1), and none before synthetic_from."""
 
-    def __init__(self, ds: InternalDataset, p: int, k: int, team: int = 3, seed: int = 0):
+    def __init__(self, ds: InternalDataset, p: int, k: int, team: int = 3, seed: int = 0, synthetic_max: int = 1, synthetic_from: int = 0):
         self.p, self.k, self.team, self.seed, self.epoch = p, k, team, seed, 0
+        self.synthetic, self.synthetic_max, self.synthetic_from = [r["synthetic"] for r in ds.rows], synthetic_max, synthetic_from
         self.images, self.views, self.place = defaultdict(list), [r["view"] for r in ds.rows], {}
         for i, r in enumerate(ds.rows):
             self.images[r["pid"]].append(i)
@@ -89,10 +91,16 @@ class LookalikeSampler:
     def _pick_images(self, pid, rng) -> list[int]:
         """k images, first one per visible side, then the rest."""
         order, seen, first, rest = [int(i) for i in rng.permutation(self.images[pid])], set(), [], []
+        made = [i for i in order if self.synthetic[i]]
+        if made:
+            order = [i for i in order if not self.synthetic[i]]
+            limit = 0 if self.epoch < self.synthetic_from else self.synthetic_max if len(order) > 1 or self.synthetic_max == 0 else self.k - 1
+            made = made[:limit]
+            seen = {self.views[i] for i in made} - {"unknown"}
         for i in order:
             (rest if self.views[i] in seen else first).append(i)
             seen.add(self.views[i])
-        out = (first + rest)[: self.k]
+        out = made + (first + rest)[: self.k - len(made)]
         return out + [int(i) for i in rng.choice(order, self.k - len(out))] if len(out) < self.k else out
 
     def __iter__(self):

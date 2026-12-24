@@ -102,3 +102,68 @@ def make_scene(root, videos=4, per_video=8, seed=0, tracker=False) -> dict:
             meta["tracks"].append({"track_id": t, "crops": sorted(cs, key=lambda c: c["frame"]), **({"hypo_id": t} if tracker else {})})
         (root / "videos" / vid / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return truth
+
+
+# ---- loose photos ----------------------------------------------------------------------------------------------------------
+
+MODELS = {("peugeot", "208"): 1.5, ("renault", "clio"): 1.9, ("volkswagen", "golf"): 2.3, ("dacia", "duster"): 1.2, ("fiat", "ducato"): 0.95}  # width / height
+
+
+def photo_encode(images) -> np.ndarray:
+    """Like toy_encode, but the visible side weighs more than the individual, as in a real encoder: two similar cars from the front are closer than
+    the front and the rear of one car."""
+    out = []
+    for im in images:
+        s = cv2.resize(im, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32) / 255 - 0.5
+        body, mark, sides = s[11:13, 4:28].mean((0, 1)), s[15:19, 12:20].reshape(4, 2, 4, 3).mean((0, 2)), s[25:27, 3:29].mean(0)
+        out.append(np.r_[2.0 * body, 1.0 * mark.ravel(), 0.9 * np.repeat(sides, 2) / np.sqrt(2) * 1.6, 2.0 * np.log(im.shape[1] / im.shape[0]), 0.6])
+    return np.stack(out)
+
+
+def draw_photo(v: dict, azimuth: float, rng, h=150) -> np.ndarray:
+    return draw(v["paint"], azimuth, v["mark"], round(h * v["shape"]), h, rng)
+
+
+def make_photos(root, work, vehicles=60, seed=0, wrong_model=0.05, unknown=0.1) -> tuple[dict, dict]:
+    """<root>/<photo>_<n>.jpg: every vehicle has 1 to 5 photos from random sides, and some pictures show two vehicles. Writes the descriptions that a
+    vision-language model would give, with mistakes. Returns ({uid: vehicle}, {vehicle: how it looks})."""
+    root, work, rng = Path(root), Path(work), np.random.default_rng(seed)
+    root.mkdir(parents=True)
+    work.mkdir(parents=True, exist_ok=True)
+    looks, truth, shots, lines = {}, {}, [], []
+    names, paints = list(MODELS), list(PAINT)
+    for k in range(vehicles):
+        model = names[(k // 6) % len(names)]
+        looks[f"car{k}"] = {"model": model, "shape": MODELS[model], "paint": paints[(k // 3) % len(paints)], "mark": rng.integers(0, 256, (2, 3))}
+        sides = rng.integers(0, 8, 1 + k % 5)
+        shots += [(f"car{k}", (45.0 * s + rng.uniform(-15, 15) + 180) % 360 - 180) for s in sides]
+    order, n = [shots[i] for i in rng.permutation(len(shots))], 0
+    while order:
+        together = [order.pop()]
+        if order and rng.random() < 0.3 and order[-1][0] != together[0][0]:
+            together.append(order.pop())
+        for m, (name, az) in enumerate(together):
+            uid, v = f"img{n:04d}_{m}.jpg", looks[name]
+            cv2.imwrite(str(root / uid), draw_photo(v, az, rng), [cv2.IMWRITE_JPEG_QUALITY, 95])
+            truth[uid] = {"vehicle": name, "azimuth": az}
+            make, model = v["model"] if rng.random() > wrong_model else names[rng.integers(len(names))]
+            known = rng.random() > unknown
+            lines.append({"uid": uid, "make": make if known else None, "model": model if known else None, "model_agreement": 1.0, "years": [2015, 2020] if known else None,
+                          "colour": v["paint"], "body": None, "azimuth": float((round(az / 45) * 45 + 180) % 360 - 180), "marks": []})
+        n += 1
+    (work / "attributes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    return truth, looks
+
+
+def person(screens, photos, truth, path, error=0.0, seed=0) -> int:
+    """Answers one page like the html file does. Returns the number of pairs."""
+    rng, rows = np.random.default_rng(seed), ["uid_a,uid_b,answer"]
+    of = lambda i: truth[photos.crops[i].uid]["vehicle"]  # noqa: E731
+    for s in screens:
+        for i, j, _ in s["pairs"]:
+            same = (of(i) == of(j)) != (rng.random() < error)
+            rows.append(f'"{photos.crops[i].uid}","{photos.crops[j].uid}",{"same" if same else "different"}')
+        rows += [f'"{photos.crops[s["anchor"][0]].uid}","{photos.crops[i].uid}",different' for i in s["anchor"][1:] if of(i) != of(s["anchor"][0])]
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return len(rows) - 1
