@@ -20,7 +20,7 @@
 #   REID_WEIGHTS  teacher checkpoint (default models/veri_sbs_R50-ibn.pth)
 #   REID_REPO     fast-reid clone     (default external/fast-reid)
 # Needs experiments/label_map.json (python -m distill.check_labels --write-map). ImageNet weights are read from models/pretrained/<backbone>.pth or
-# models/<backbone>_imagenet.pth; a backbone without such a file starts from random weights (nothing is downloaded).
+# models/<backbone>_imagenet.pth; a run whose backbone has no such file is SKIPPED (listed with the download links) unless --allow-scratch (nothing is downloaded).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
