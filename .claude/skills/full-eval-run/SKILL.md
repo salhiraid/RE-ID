@@ -33,7 +33,7 @@ Steps: `problems` -> `tracks` -> `split` -> `templates` -> `eval` -> `events` ->
 deleted or overwritten. The second model reuses problems, tracks and split; its templates, kit results and events are new, and
 `results/comparison_v1` is rebuilt over all models. A crashed track build resumes on the same command.
 
-Options: `--preproc letterbox|unpad_stretch` (default letterbox), `--val-frac 0.2`, `--steps <subset>`, and the event gates
+Options: `--preproc letterbox|unpad_stretch` (default letterbox), `--val-frac 0.2`, `--holdout-videos <file>` (video ids used for training, kept out of the split), `--steps <subset>`, and the event gates
 `--gate-radius-px 100 --gate-road-m 3 --gate-road-speed-mps 40`, and for the temporal step `--max-lag 60 --t-step 1 --d-bins 1 2 5 10 20` (it reuses
 `--gate-road-m` / `--gate-road-speed-mps` as its distance gate). Rerunning with different gates or temporal options stops with a message (use a new
 `--work`, or `full-eval-events` / `full-eval-temporal`). `--temporal-problems-only [--temporal-queries involved|all]` runs the temporal step at the swap/switch frames only (output `<work>/temporal_problems/<model>__<preproc>/`, `--t-step` ignored; details in `full-eval-temporal`). The `recovery` step (post-event re-link: do the 10 frames after a swap/switch match the history before T, how many tracker errors are corrected or harmed) writes `<work>/recovery/<model>__<preproc>/`; options `--recovery-post-frames/-history-window/-parts/-per-part/-queries/-no-sheets/-max-sheets`; details in `full-eval-recovery`.

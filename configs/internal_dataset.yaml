@@ -1,0 +1,46 @@
+# Defaults of `python -m internal_dataset build | calibrate`. Copy it, set source.root and out_dir, keep only what you change.
+# Design and commands: docs/INTERNAL_DATASET.md. Numbers marked (untuned) are starting points.
+source:
+  type: kit                 # kit = output of dataset_generator or a track_set (videos/<id>/meta.json) | folder = images only
+  root: /path/to/car_dataset
+  pattern: null             # folder: regex on the relative path with named groups video, track, frame (any subset),
+                            # e.g. '(?P<video>[^/]+)/(?P<track>[^/]+)/(?P<frame>\d+)\.jpg'; null = nothing is known about an image
+  fps: null                 # folder with frame numbers: frames per second, so that time differences are known
+out_dir: /path/to/internal_reid_v1   # outside git, must be new or empty
+labels: annotation          # annotation = vehicle ids from the annotation | images = no annotation, vehicles are found by the encoder
+
+exclude_splits: []          # eval_split_v1.json of the tracking evaluation: its videos are never used for training
+exclude_videos: []
+
+encoder: encoders.fastreid:encode   # groups the crops (environment variables as in docs/ENCODERS.md)
+batch: 64
+probe: null                 # probe.npz of `python -m internal_dataset probe`: colour and type learned from the VeRi labels
+calibration: null           # calibration.npz of `python -m internal_dataset calibrate`: needed for labels: images
+
+views:
+  per_vehicle: 12           # crops kept per vehicle, as different as possible
+  min_crops: 4              # vehicles with fewer different views are dropped
+  min_dist: 0.25            # two crops closer than this are near-duplicates (1 = 45 degrees, or a factor 2 in size, or 2 s) (untuned)
+  min_side_px: 32
+  max_occluded: 0.25        # share of occluded crops per vehicle
+  candidates: 24            # crops per tracklet that are embedded in the image-only mode and in calibrate
+  heading_window_s: 0.5     # driving direction = line fit over +- this time
+  min_speed_mps: 1.0
+
+tracks:                     # image-only mode with track information: where a tracker may have changed vehicle
+  touch_overlap: 0.15       # a track is cut while its box covers this share of the smaller of two boxes (untuned)
+  gap_steps: 3              # and at gaps longer than this many usual frame steps
+
+groups:                     # look-alikes (same model and colour, different vehicle)
+  target_precision: 0.95    # calibrate: share of image-only pairs that must really be one vehicle
+  lookalike_cos: null       # null = measured: as similar as one vehicle is to itself in another view
+  colour_min: 0.5           # colours less compatible than this are never one group (untuned)
+  size_ratio_max: 1.25      # nor vehicles whose relative sizes differ more (untuned)
+
+select:
+  max_vehicles: 800         # about 800 x 10 crops: small, reviewable by hand in a few hours
+  max_per_video: 40
+  val_frac: 0.2             # whole videos / sites
+  seed: 0
+
+sheets: true                # review pages, look-alikes next to each other

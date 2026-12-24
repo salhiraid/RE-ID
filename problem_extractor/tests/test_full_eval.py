@@ -71,6 +71,25 @@ class SplitRuleTest(unittest.TestCase):
         self.assertIn("vid002", msg)
         self.assertFalse(c.split_path.exists())
 
+    def test_holdout_videos_are_in_neither_set(self):
+        make_fake_dataset(self.tmp / "out" / "track_set", n_videos=6, tracklets=(4, 5), crops=(6, 9), windows_paths=False)
+        lst = self.tmp / "train_videos.txt"
+        lst.write_text("# used for training\nvid001\n\nvid004  # same site\n")
+        c = ctx(self.tmp, holdout_videos=lst)
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            skipped, msg = fe.step_split(c)
+        s = read_json(c.split_path)
+        self.assertEqual(set(s["validation"]) | set(s["test"]), {"vid000", "vid002", "vid003", "vid005"})
+        self.assertEqual(s["holdout"], ["vid001", "vid004"])
+        self.assertIn("2 held out", msg)
+        self.assertTrue(fe.step_split(c)[0])  # the same list again is fine
+        lst.write_text("vid000\n")
+        with self.assertRaisesRegex(SystemExit, "frozen"):
+            fe.step_split(c)
+        lst.write_text("vid999\n")
+        with self.assertRaisesRegex(SystemExit, "not in the track set"):
+            fe.step_split(ctx(self.tmp, holdout_videos=lst).__class__(**{**c.__dict__, "work": self.tmp / "work2"}))
+
     def test_split_needs_the_track_set(self):
         with self.assertRaisesRegex(SystemExit, "run the 'tracks' step first"):
             fe.step_split(ctx(self.tmp))

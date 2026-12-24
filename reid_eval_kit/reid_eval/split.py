@@ -135,11 +135,14 @@ def choose(eligible, sites, n_val, n_test, seed, max_overshoot=0.5):
     return val, test, site_disjoint, warnings
 
 
-def build_split(data_root, version="v1", seed=0, n_val=30, n_test=150, criteria=None, created=None, verbose=False):
+def build_split(data_root, version="v1", seed=0, n_val=30, n_test=150, criteria=None, created=None, verbose=False, holdout=()):
+    """holdout: videos kept out of both sets, because a model is trained on them."""
     criteria = {**DEFAULT_CRITERIA, **(criteria or {})}
     data_root = Path(data_root)
     records, infos = load_dataset_with_info(data_root, verbose=verbose, check_files=False, sample_images=0)
     eligible, why = eligible_videos(records, infos, criteria)
+    holdout = sorted({str(v) for v in holdout})
+    eligible = [v for v in eligible if v not in set(holdout)]
     sites = {v: infos[v].site or "?" for v in infos}
     val, test, site_disjoint, warnings = choose(eligible, sites, n_val, n_test, seed)
     by_video = group_by_video(records)
@@ -167,4 +170,5 @@ def build_split(data_root, version="v1", seed=0, n_val=30, n_test=150, criteria=
         "n_videos_eligible": len(eligible),
         "sites": {"validation": sorted({sites[v] for v in val}), "test": sorted({sites[v] for v in test})},
         "warnings": warnings,
+        **({"holdout": holdout} if holdout else {}),
     }

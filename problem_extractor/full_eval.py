@@ -87,6 +87,7 @@ class Ctx:
     recovery_correctability: bool = True
     recovery_direction: str = "post_query"
     refresh_events: bool = False
+    holdout_videos: Optional[Path] = None
 
     @property
     def problems_dir(self) -> Path:
@@ -176,11 +177,21 @@ def step_tracks(c: Ctx) -> Tuple[bool, str]:
 
 
 def step_split(c: Ctx) -> Tuple[bool, str]:
+    held = make_split.read_video_list(c.holdout_videos) if c.holdout_videos else []
     if c.split_path.exists():
+        split = json.loads(c.split_path.read_text(encoding="utf-8")) if held else {}
+        used = sorted(set(held) & {*split.get("validation", []), *split.get("test", [])})
+        if used:
+            raise SystemExit(f"split: {c.split_path} is frozen and evaluates {len(used)} of the --holdout-videos ({', '.join(used[:5])}): "
+                             "a model trained on them cannot be judged with it. Use a new --work folder")
         return True, f"{c.split_path} exists"
     need(c.track_set / "summary.json", "tracks")
     records, infos = load_dataset_with_info(c.track_set, verbose=False, check_files=False, sample_images=0)
     eligible, why = eligible_videos(records, infos, DEFAULT_CRITERIA)
+    unknown = sorted(set(held) - set(infos))
+    if unknown:
+        raise SystemExit(f"split: {len(unknown)} of the --holdout-videos are not in the track set: {', '.join(unknown[:5])}")
+    eligible = [v for v in eligible if v not in held]
     if len(eligible) < 2:
         reasons = "\n".join(f"  {v}: {r}" for v, r in sorted(why.items())) or "  (no video in the track set)"
         raise SystemExit(f"split: {len(eligible)} eligible video(s) of {len(infos)}, at least 2 are needed (one validation, one test). "
@@ -188,10 +199,12 @@ def step_split(c: Ctx) -> Tuple[bool, str]:
     n_val = min(max(1, round(c.val_frac * len(eligible))), len(eligible) - 1)  # python round; test keeps at least one video
     c.split_path.parent.mkdir(parents=True, exist_ok=True)
     rc = make_split.main(["--data", str(c.track_set), "--out", str(c.split_path), "--n-val", str(n_val),
-                          "--n-test", str(len(eligible) - n_val)])
+                          "--n-test", str(len(eligible) - n_val),
+                          *(["--holdout-videos", str(c.holdout_videos)] if held else [])])
     if rc != 0:
         raise SystemExit("split: make_split refused the split (see the messages above)")
-    return False, f"{len(eligible)} eligible videos: {n_val} validation, {len(eligible) - n_val} test -> {c.split_path}"
+    return False, (f"{len(eligible)} eligible videos: {n_val} validation, {len(eligible) - n_val} test"
+                   + (f", {len(held)} held out for training" if held else "") + f" -> {c.split_path}")
 
 
 def step_templates(c: Ctx) -> Tuple[bool, str]:
@@ -353,6 +366,8 @@ def main(argv=None) -> int:
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--preproc", default="letterbox", choices=["letterbox", "unpad_stretch"])
     ap.add_argument("--val-frac", type=float, default=0.2)
+    ap.add_argument("--holdout-videos", type=Path, default=None, metavar="FILE",
+                    help="split: text file with one video id per line; these videos are used for training and stay out of validation and test")
     ap.add_argument("--gate-radius-px", type=float, default=100.0, help="events: motion gate")
     ap.add_argument("--gate-road-m", type=float, default=3.0, help="events and temporal: road / distance gate, base distance (m)")
     ap.add_argument("--gate-road-speed-mps", type=float, default=40.0,
@@ -406,7 +421,7 @@ def main(argv=None) -> int:
             a.temporal_sheet_queries or 6, a.temporal_max_sheets, a.recovery_post_frames, a.recovery_history_window, a.recovery_parts,
             a.recovery_per_part, a.recovery_queries, not a.recovery_no_sheets, a.recovery_max_sheets, tuple(a.recovery_lambdas),
             a.recovery_dist_scale_px, not a.recovery_no_distance_factor, not a.recovery_no_correctability, a.recovery_direction,
-            a.refresh_events)
+            a.refresh_events, a.holdout_videos)
     run(c, a.steps)
     return 0
 

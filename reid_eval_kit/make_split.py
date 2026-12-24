@@ -12,6 +12,13 @@ from reid_data import load_dataset_with_info
 from reid_eval.split import build_split, split_problems
 
 
+def read_video_list(path) -> list[str]:
+    """One video id per line; empty lines and # comments are ignored."""
+    with open(path, encoding="utf-8") as f:
+        ids = [line.split("#", 1)[0].strip() for line in f]
+    return [v for v in ids if v]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", required=True, help="dataset root")
@@ -25,12 +32,15 @@ def main(argv=None):
     ap.add_argument("--min-crops", type=int, default=20)
     ap.add_argument("--require-calibration", action="store_true",
                     help="only videos with calibration are eligible (default: not required; their delta-position/azimuth bins are 'unknown')")
+    ap.add_argument("--holdout-videos", default=None, metavar="FILE",
+                    help="text file, one video id per line: videos kept out of validation and test (they are used for training)")
     ap.add_argument("--created", default=None, help="fixed timestamp (only to make two runs byte-identical)")
     ap.add_argument("--check", action="store_true", help="re-derive the split and compare to --out (ignoring `created`)")
     a = ap.parse_args(argv)
 
     version = a.version or (a.out.rsplit("eval_split_", 1)[-1].rsplit(".json", 1)[0] if "eval_split_" in a.out else "v1")
     split = build_split(a.data, version=version, seed=a.seed, n_val=a.n_val, n_test=a.n_test, created=a.created,
+                        holdout=read_video_list(a.holdout_videos) if a.holdout_videos else (),
                         criteria={"min_tracklets": a.min_tracklets, "min_crops_per_tracklet": a.min_crops_per_tracklet,
                                   "min_crops": a.min_crops, "require_calibration": a.require_calibration})
     problems = split_problems(split, load_dataset_with_info(a.data, verbose=False, check_files=False, sample_images=0)[0])

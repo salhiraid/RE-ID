@@ -22,7 +22,7 @@ Nothing is encoded twice: the problem crops of `problem_set_v2` are not needed f
 
 ```
 python -m problem_extractor.full_eval --config <yaml> --encoder <module:function> --model-name <name> --work <dir> \
-    [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
+    [--device cuda|cpu] [--batch 64] [--preproc letterbox|unpad_stretch] [--val-frac 0.2] [--holdout-videos FILE] [--steps ...] [--gate-radius-px 100] [--gate-road-m 3] [--gate-road-speed-mps 40] \
     [--max-lag 60] [--t-step 1] [--d-bins 1 2 5 10 20] [--temporal-problems-only [--temporal-queries involved|all]] [--refresh-events]
 ```
 
@@ -43,7 +43,8 @@ Steps, in order. A step whose output exists is skipped (a message says so); noth
 `--device` sets `REID_DEVICE` (the encoders read it) and is passed to the kit evaluation.
 
 Split rule (video separation): let E = eligible videos (kit criteria). `n_val = min(max(1, round(val_frac * E)), E - 1)` (the test set is never empty; the kit keeps whole sites together, so validation can overshoot), `n_test = E - n_val`
-(every eligible video is used; no video is in both sets). If E < 2: stop with a message that lists, per video, why it is not eligible
+(every eligible video is used; no video is in both sets). `--holdout-videos FILE` (one video id per line) removes
+these videos from E because a model is trained on them (`docs/INTERNAL_DATASET.md`); an existing split that contains one of them is refused. If E < 2: stop with a message that lists, per video, why it is not eligible
 (`eligible_videos` returns the reasons). The split warns (kit warning, kept) when site-disjoint validation is impossible.
 
 ## 3. Track set metadata (changes to `track_dataset.py`)
