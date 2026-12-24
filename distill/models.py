@@ -28,6 +28,8 @@ student_config keys (all serialisable, stored in checkpoints):
     num_classes     575 for VeRi (teacher classifier size)
     teacher_dim     2048
     cls_scale       0 = plain linear classifier; s > 0 = s * cos(feat, W) (cosine classifier like the teacher's logits)
+    num_internal    0, or the number of internal vehicles: a second training-only classifier (out["logits_int"]), see distill/internal.py
+    internal_scale  cls_scale of that classifier. 64 serves only to match the teacher's logits; a softer one keeps pulling a vehicle's images together
 
 Checkpoint format (save_student / load_student): {"student_config": dict, "state_dict": ..., "epoch": int, "metrics": dict}.
 """
@@ -41,7 +43,7 @@ import torch.nn.functional as F
 from torch import nn
 
 DEFAULTS = {"backbone": "osnet_x0_25", "source": "auto", "pretrained": False, "pretrained_path": None, "student_input": [256, 128],
-            "embed_dim": None, "allow_large_embed": False, "num_classes": 575, "teacher_dim": 2048, "cls_scale": 0}
+            "embed_dim": None, "allow_large_embed": False, "num_classes": 575, "teacher_dim": 2048, "cls_scale": 0, "num_internal": 0, "internal_scale": 16}
 MAX_EMBED_DIM = 256
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -170,6 +172,7 @@ class Student(nn.Module):
         self.neck = nn.BatchNorm1d(self.feat_dim)
         self.neck.bias.requires_grad_(False)
         self.classifier = nn.Linear(self.feat_dim, cfg["num_classes"], bias=False)
+        self.classifier_int = nn.Linear(self.feat_dim, cfg["num_internal"], bias=False) if cfg["num_internal"] else None
         self.projector = nn.Linear(self.feat_dim, cfg["teacher_dim"])
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1) * 255, persistent=False)
         self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1) * 255, persistent=False)
@@ -181,16 +184,19 @@ class Student(nn.Module):
             x = F.interpolate(x, size=size, mode="bicubic", antialias=True, align_corners=False)
         return self.neck(self.embed(self.backbone(x).mean(dim=(2, 3))))
 
+    @staticmethod
+    def _logits(feat: torch.Tensor, head: nn.Linear, s: float) -> torch.Tensor:
+        return s * F.linear(F.normalize(feat), F.normalize(head.weight)) if s > 0 else head(feat)
+
     def forward(self, x: torch.Tensor, train: bool = True) -> dict:
         feat = self.encode(x)
         if not train:
             return {"feat": feat}
-        s = self.student_config["cls_scale"]
-        if s > 0:
-            logits = s * F.linear(F.normalize(feat), F.normalize(self.classifier.weight))
-        else:
-            logits = self.classifier(feat)
-        return {"feat": feat, "logits": logits, "proj": self.projector(feat)}
+        c = self.student_config
+        out = {"feat": feat, "logits": self._logits(feat, self.classifier, c["cls_scale"]), "proj": self.projector(feat)}
+        if self.classifier_int is not None:
+            out["logits_int"] = self._logits(feat, self.classifier_int, c["internal_scale"])
+        return out
 
 
 def build_student(cfg: dict) -> Student:

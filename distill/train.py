@@ -14,8 +14,11 @@ inside Student.encode. At start the teacher's ID top-1 on `teacher.sanity_images
 `teacher.sanity_min_acc`, else the run aborts (wrong pid map / data root). LR is a pure function of the iteration (linear
 warmup, then cosine), so --resume continues at the exact epoch and LR.
 
-Artifacts in <output.dir>/<id>/: config.yaml (resolved), log.jsonl (one json per epoch), best.pth (best VeRi mAP, or the last
-epoch when eval is off), last.pth (a student checkpoint plus optimizer / scaler / best state, for --resume), metrics.json, tb/
+data.internal.root adds our own vehicles (internal_dataset): every batch = p x k VeRi images + internal.p x k internal images, chosen by
+distill.internal.LookalikeSampler. The internal val split is then evaluated too and best.pth is chosen by eval.select (default int_tar1).
+
+Artifacts in <output.dir>/<id>/: config.yaml (resolved), log.jsonl (one json per epoch), best.pth (best eval.select, VeRi mAP by
+default, or the last epoch when eval is off), last.pth (a student checkpoint plus optimizer / scaler / best state, for --resume), metrics.json, tb/
 (optional). A line is appended to output.log_md when the run finishes. `--resume` refuses a config whose data / student / loss / train
 sections differ from the run's config.yaml (the keys are listed) unless `--force-resume`; the new config is then saved as
 config.resume_<n>.yaml, config.yaml itself is written once. last.pth also holds the teacher reference result.
@@ -44,11 +47,13 @@ from typing import Any
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
 from . import eval_veri
 from .data import TEACHER_SIZE, VeRiDataset, build_transform, check_label_count
+from .internal import InternalDataset, LookalikeSampler, MixedSampler, evaluate_internal, scores
 from .losses import DistillLoss
+from .models import DEFAULTS as STUDENT_DEFAULTS
 from .models import build_student, check_embed_dim, count_params, save_student
 from .sampler import PKBatchSampler
 from .teacher import build_teacher, id_sanity
@@ -59,15 +64,19 @@ BASE_CONFIG = ROOT / "configs" / "distill" / "base.yaml"
 # ---- config -------------------------------------------------------------------------------------------------------
 
 # type of keys whose default is null (types of the others come from base.yaml)
-NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "student.pretrained_path": str, "teacher.weights": str, "teacher.repo": str,
+NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "data.internal.root": str, "eval.select": str,
+              "student.pretrained_path": str, "teacher.weights": str, "teacher.repo": str,
               "train.batches_per_epoch": int, "student.embed_dim": int, "data.aug.color_jitter": dict, "output.log_md": str}
-NUMBER = {"train.warmup_epochs", "student.cls_scale"}  # default is an int but fractions are fine
+SELECT = ("mAP", "int_tar1", "int_tar1_hard", "int_top1", "int_top1_hard")
+NUMBER = {"train.warmup_epochs", "student.cls_scale", "student.internal_scale"}  # default is an int but fractions are fine
 OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / build_transform
 ENUMS = {"student.source": ("auto", "torchreid", "timm", "torchvision"), "train.optimizer": ("sgd", "adamw"),
-         "loss.embed_kind": ("cosine", "l2"), "loss.relation_kind": ("kl", "mse"), "loss.smoothing": ("fastreid", "torch"), "data.label_order": ("string", "numeric")}
-MINIMA = {"seed": 0, "data.num_workers": 0, "teacher.sanity_images": 0, "teacher.sanity_min_acc": 0, "train.p": 2, "train.k": 1,
+         "loss.embed_kind": ("cosine", "l2"), "loss.relation_kind": ("kl", "mse"), "loss.smoothing": ("fastreid", "torch"), "data.label_order": ("string", "numeric"),
+         "eval.select": SELECT}
+MINIMA = {"data.internal.p": 2, "data.internal.team": 1, "data.internal.occlude_prob": 0,
+          "seed": 0, "data.num_workers": 0, "teacher.sanity_images": 0, "teacher.sanity_min_acc": 0, "train.p": 2, "train.k": 1,
           "train.epochs": 1, "train.batches_per_epoch": 1, "train.lr": 0, "train.momentum": 0, "train.weight_decay": 0,
-          "train.warmup_epochs": 0, "train.warmup_start_factor": 0, "train.min_lr": 0, "train.grad_clip": 0, "student.cls_scale": 0,
+          "train.warmup_epochs": 0, "train.warmup_start_factor": 0, "train.min_lr": 0, "train.grad_clip": 0, "student.cls_scale": 0, "student.internal_scale": 0,
           "eval.every": 0, "eval.batch": 1, "eval.workers": 0, "loss.relation_temp": 1e-6, "loss.logit_temp": 1e-6}
 
 
@@ -189,6 +198,8 @@ def validate(cfg: dict) -> dict:
     if dev is not None and not re.fullmatch(r"cpu|cuda(:\d+)?", dev):
         die(f"device must be cpu, cuda or cuda:N, got {dev!r}")
     t = cfg["train"]
+    if cfg["data"]["internal"]["root"] is None and (cfg["eval"]["select"] or "mAP") != "mAP":
+        die(f"eval.select {cfg['eval']['select']!r} needs data.internal.root")
     if t["warmup_epochs"] >= t["epochs"]:
         die(f"train.warmup_epochs ({t['warmup_epochs']}) must be smaller than train.epochs ({t['epochs']})")
     if t["min_lr"] > t["lr"]:
@@ -281,7 +292,10 @@ def _evaluate(student, cfg: dict, device) -> dict:
     e = cfg["eval"]
     student.eval()
     try:
-        return _flat(eval_veri.run(student.encode, cfg["data"]["root"], e["batch"], str(device), e["flip_test"], e["workers"]))
+        out = _flat(eval_veri.run(student.encode, cfg["data"]["root"], e["batch"], str(device), e["flip_test"], e["workers"]))
+        if cfg["data"]["internal"]["root"] is not None:
+            out.update(evaluate_internal(student.encode, cfg["data"]["internal"]["root"], "val", e["batch"], str(device), e["workers"]))
+        return out
     finally:
         student.train()
 
@@ -302,6 +316,8 @@ def _append_log_md(path: Path, cfg: dict, metrics: dict, student_cfg: dict, conf
     res = f"mAP {best['mAP'] * 100:.1f} R1 {best['rank1'] * 100:.1f}" if best else "no eval"
     h, w = metrics["input_size"]
     p = metrics["params"]
+    if best and best.get("int_tar1") is not None:
+        res += f", internal TAR@FAR1% {best['int_tar1'] * 100:.1f}" + (f" top-1 {best['int_top1'] * 100:.1f}" if best["int_top1"] is not None else "")
     note = f"{student_cfg['backbone']}, embed {metrics['embed_dim']}, input {h}x{w}, {p['deploy'] / 1e6:.2f}M deploy / {p['total'] / 1e6:.2f}M total params, {metrics['epochs_done']} epochs"
     if metrics["teacher_reference"]:
         note += f", teacher mAP {metrics['teacher_reference']['mAP'] * 100:.1f}"
@@ -349,7 +365,8 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         if not (out / "last.pth").is_file():
             die(f"--resume: {out / 'last.pth'} does not exist")
         if (out / "config.yaml").is_file():
-            diff = config_diff(_yaml((out / "config.yaml").read_text(encoding="utf-8")), cfg)
+            old = _merge(_yaml(BASE_CONFIG.read_text(encoding="utf-8")), _yaml((out / "config.yaml").read_text(encoding="utf-8")))
+            diff = config_diff(old, cfg)  # keys newer than the run count as their default, which is what the run did
             if diff and not force_resume:
                 die(f"--resume: the config differs from {out / 'config.yaml'} (the run it continues):\n  " + "\n  ".join(diff)
                     + "\nrestore those values, or pass --force-resume to continue anyway (the new config is saved as config.resume_<n>.yaml)")
@@ -391,6 +408,22 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
                              "classifier (wrong data root, pid relabel, or checkpoint). Run python -m distill.check_labels --write-map and set data.label_map. "
                              "Set teacher.sanity_min_acc=0 only to skip on purpose.")
 
+    ic, ours = d["internal"], None
+    select = cfg["eval"]["select"] or ("int_tar1" if ic["root"] else "mAP")
+    if ic["root"] is not None:
+        try:
+            ours = InternalDataset(ic["root"], "train", build_transform({**d["aug"], "size": TEACHER_SIZE}, train=True), train_ds.num_classes, ic["occlude_prob"])
+            LookalikeSampler(ours, ic["p"], t["k"])
+            if cfg["eval"]["every"] > 0:  # with random features: is there enough to measure? (now, not after the first epochs)
+                rows = InternalDataset(ic["root"], "val").rows
+                probe = scores(np.random.default_rng(0).normal(size=(len(rows), 8)), rows)
+                if select != "mAP" and probe[select] is None:
+                    raise ValueError(f"the val split has too few pairs for eval.select {select} (same / different / look-alike pairs inside one "
+                                     f"video: {probe['int_pairs']}); add val videos or choose another of {list(SELECT)}")
+        except (ValueError, OSError) as exc:
+            die(f"data.internal: {exc}")
+        log(f"[internal] {ic['root']}: {len(ours)} train images of {ours.num_classes} vehicles in {len(ours.videos)} videos; best.pth by {select}")
+
     if wipe:
         for name in ARTIFACTS:
             (out / name).unlink(missing_ok=True)
@@ -398,14 +431,19 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
     out.mkdir(parents=True, exist_ok=True)
 
     try:
-        student = build_student({**cfg["student"], "num_classes": train_ds.num_classes, "teacher_dim": teacher.feat_dim}).to(device).train()
+        student = build_student({**cfg["student"], "num_classes": train_ds.num_classes, "teacher_dim": teacher.feat_dim,
+                                 "num_internal": ours.num_classes if ours else 0}).to(device).train()
     except (ValueError, FileNotFoundError, RuntimeError) as exc:  # e.g. no internet for the ImageNet weights: the message says what to set
         die(str(exc))
     params = count_params(student)
     sampler = PKBatchSampler(train_ds.labels, t["p"], t["k"], cfg["seed"], t["batches_per_epoch"])
+    data = train_ds
+    if ours is not None:
+        sampler = MixedSampler(sampler, LookalikeSampler(ours, ic["p"], t["k"], ic["team"], cfg["seed"]), len(train_ds))
+        data = ConcatDataset([train_ds, ours])
     bpe = len(sampler)
     gen = torch.Generator()
-    loader = DataLoader(train_ds, batch_sampler=sampler, num_workers=d["num_workers"], pin_memory=device.type == "cuda", generator=gen)
+    loader = DataLoader(data, batch_sampler=sampler, num_workers=d["num_workers"], pin_memory=device.type == "cuda", generator=gen)
     criterion = DistillLoss(cfg["loss"])
     optimizer = build_optimizer(student, t)
     use_amp = device.type == "cuda" and t["amp"]
@@ -416,7 +454,7 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
     start_epoch, best, ev_on, t_ref = 0, None, cfg["eval"]["every"] > 0, None
     if resume:
         ck = torch.load(out / "last.pth", map_location=device, weights_only=True)
-        if ck["student_config"] != student.student_config:
+        if {**STUDENT_DEFAULTS, **ck["student_config"]} != student.student_config:  # keys newer than the checkpoint = their default
             die(f"--resume: the student in {out / 'last.pth'} differs from the config ({ck['student_config']} vs {student.student_config})")
         student.load_state_dict(ck["state_dict"], strict=True)
         optimizer.load_state_dict(ck["optimizer"])
@@ -460,7 +498,8 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
                 t_feat, t_logits = teacher(img)
             with torch.autocast(device.type, enabled=use_amp):
                 out_s = student(img)
-            loss, parts = criterion({k: v.float() for k, v in out_s.items()}, labels, t_feat.float(), t_logits.float())
+            loss, parts = criterion({k: v.float() for k, v in out_s.items()}, labels, t_feat.float(), t_logits.float(),
+                                    train_ds.num_classes if ours is not None else None)
             if not math.isfinite(parts["total"]):
                 raise RuntimeError(f"non-finite loss at epoch {epoch + 1} batch {i}: {parts}; lower train.lr or check the data")
             optimizer.zero_grad(set_to_none=True)
@@ -478,7 +517,7 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         ev = None
         if ev_on and (done % cfg["eval"]["every"] == 0 or done == t["epochs"]):
             ev = _evaluate(student, cfg, device)
-            if best is None or ev["mAP"] > best["mAP"]:
+            if best is None or ev[select] > best[select]:
                 best = {**ev, "epoch": done}
                 save_student(out / "best.pth", student, done, ev)
         if not ev_on:
@@ -494,9 +533,11 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
                 writer.add_scalar(f"loss/{k}", v, done)
             writer.add_scalar("lr", lr, done)
             for k, v in (ev or {}).items():
-                writer.add_scalar(f"eval/{k}", v, done)
+                if isinstance(v, (int, float)):
+                    writer.add_scalar(f"eval/{k}", v, done)
         log(f"[epoch {done}/{t['epochs']}] lr={lr:.5f} loss={mean['total']:.4f} " + " ".join(f"{k}={v:.4f}" for k, v in mean.items() if k != "total")
-            + (f" | mAP={ev['mAP'] * 100:.2f} R1={ev['rank1'] * 100:.2f}" if ev else "") + f" | {train_s:.1f}s")
+            + (f" | mAP={ev['mAP'] * 100:.2f} R1={ev['rank1'] * 100:.2f}" if ev else "")
+            + "".join(f" {k}={v * 100:.2f}" for k, v in (ev or {}).items() if k.startswith("int_") and isinstance(v, float)) + f" | {train_s:.1f}s")
         epochs_run += 1
     if writer:
         writer.close()
@@ -507,6 +548,7 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
                "epochs": t["epochs"], "finished": done >= t["epochs"], "best": best, "teacher_reference": t_ref,
                "label_map": None if train_ds.label_map is None else {"path": str(lm_path), "sha256": train_ds.label_map["sha256"], "n_rows": train_ds.label_map["n_rows"],
                                                                       "excluded_pids": train_ds.label_map["excluded_pids"], "dropped_images": train_ds.dropped_images},
+               "internal": None if ours is None else {"root": str(ic["root"]), "vehicles": ours.num_classes, "images": len(ours), "select": select},
                "seconds": round(time.time() - t_start, 1)}
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     if metrics["finished"] and epochs_run > 0 and cfg["output"]["log_md"]:

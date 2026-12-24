@@ -1,0 +1,3 @@
+# osnet_x0_25, embedding 128, 0.14M parameters deployed.
+base: base.yaml
+student: {backbone: osnet_x0_25, embed_dim: 128}

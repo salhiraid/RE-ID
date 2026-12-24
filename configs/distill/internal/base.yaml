@@ -1,0 +1,20 @@
+# Students trained on VeRi AND our own vehicles. The internal set comes from `python -m internal_dataset build`:
+#   python -m distill.train --config configs/distill/internal/int_osnet_ain_x0_5_e128.yaml --set data.internal.root=/data/internal_reid_v1
+# Why each setting: docs/INTERNAL_DATASET.md section 6. All numbers are UNTUNED starting points; that section lists the ablation to run.
+base: ../base.yaml
+data:
+  aug:
+    pad: 10
+    erase_prob: 0.3                 # less than VeRi-only training: occlusion by another vehicle is added below
+    color_jitter: {prob: 0.5, brightness: 0.2, contrast: 0.2, saturation: 0.1, hue: 0.0}   # hue stays 0: paint colour is identity
+    low_res_prob: 0.3
+    low_res_px: [24, 64]
+    blur_prob: 0.15
+    jpeg_prob: 0.3
+  internal: {p: 12, team: 3, occlude_prob: 0.3}
+student: {student_input: [160, 160]}   # vehicles are not standing persons: square, and 22 % fewer pixels than 256x128
+loss:
+  weights: {embed: 0.5, relation: 0.5, logit: 0.5, id: 1.0, triplet: 1.0, circle: 0.0}   # circle: an option to compare, see the ablation
+  relation_fix: true
+train: {p: 10, k: 4}                # batch = 10 x 4 VeRi + 12 x 4 internal = 88
+eval: {select: int_tar1}            # best.pth by our own validation videos, not by VeRi mAP

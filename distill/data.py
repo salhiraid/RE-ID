@@ -32,6 +32,7 @@ ToTensor without /255, RandomErasing on the tensor; eval = resize only (same pix
 """
 from __future__ import annotations
 
+import io
 import re
 from pathlib import Path
 
@@ -53,6 +54,11 @@ DEFAULT_AUG = {
     "erase_prob": 0.5,  # RandomErasing; 0 = off
     "erase_value": IMAGENET_MEAN_255,
     "color_jitter": None,  # or {"prob": .5, "brightness": .15, "contrast": .15, "saturation": .1, "hue": .1}
+    # what our road cameras do to an image, applied to the original crop (all off by default)
+    "low_res_prob": 0.0,  # shrink so that the shorter side has low_res_px[0]..[1] pixels: a far vehicle
+    "low_res_px": (24, 64),
+    "blur_prob": 0.0,  # motion blur of 3, 5 or 7 % of the width, along the road
+    "jpeg_prob": 0.0,  # JPEG / video compression, quality 25..70
 }
 
 
@@ -111,8 +117,33 @@ class ToTensor255:
         return torch.from_numpy(np.asarray(img, dtype=np.float32)).permute(2, 0, 1).contiguous()
 
 
+class CameraEffects:
+    """Low resolution, motion blur, compression on a PIL image, each with its own probability (torch's random state, as the other steps)."""
+
+    def __init__(self, low_res_prob: float, low_res_px, blur_prob: float, jpeg_prob: float):
+        self.low, self.px, self.blur, self.jpeg = low_res_prob, tuple(low_res_px), blur_prob, jpeg_prob
+
+    def __call__(self, img):
+        r = torch.rand(6).tolist()
+        w, h = img.size
+        if r[0] < self.low:
+            side = self.px[0] + r[1] * (self.px[1] - self.px[0])
+            if side < min(w, h):
+                s = side / min(w, h)
+                img = img.resize((max(1, round(w * s)), max(1, round(h * s))), Image.BICUBIC)
+        if r[2] < self.blur:
+            n = max(3, int(img.size[0] * (0.03, 0.05, 0.07)[int(r[3] * 3)])) // 2  # mean over 2n + 1 pixels, horizontal only
+            c = np.cumsum(np.pad(np.asarray(img, np.float64), ((0, 0), (n + 1, n), (0, 0)), "edge"), axis=1)
+            img = Image.fromarray(((c[:, 2 * n + 1:] - c[:, :-2 * n - 1]) / (2 * n + 1)).round().astype(np.uint8))
+        if r[4] < self.jpeg:
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=int(25 + 45 * r[5]))
+            img = Image.open(buf).convert("RGB")
+        return img
+
+
 def build_transform(cfg: dict | None = None, train: bool = True):
-    """Train: Resize, flip, Pad + RandomCrop, ColorJitter, ToTensor255, RandomErasing. Eval: Resize + ToTensor255. cfg keys: DEFAULT_AUG."""
+    """Train: [CameraEffects], Resize, flip, Pad + RandomCrop, ColorJitter, ToTensor255, RandomErasing. Eval: Resize + ToTensor255. cfg keys: DEFAULT_AUG."""
     cfg = {**DEFAULT_AUG, **(cfg or {})}
     unknown = set(cfg) - set(DEFAULT_AUG)
     if unknown:
@@ -121,6 +152,8 @@ def build_transform(cfg: dict | None = None, train: bool = True):
     steps = [T.Resize(size, interpolation=T.InterpolationMode.BICUBIC)]
     if not train:
         return T.Compose(steps + [ToTensor255()])
+    if cfg["low_res_prob"] > 0 or cfg["blur_prob"] > 0 or cfg["jpeg_prob"] > 0:
+        steps.insert(0, CameraEffects(cfg["low_res_prob"], cfg["low_res_px"], cfg["blur_prob"], cfg["jpeg_prob"]))
     if cfg["flip_prob"] > 0:
         steps.append(T.RandomHorizontalFlip(p=cfg["flip_prob"]))
     if cfg["pad"] > 0:

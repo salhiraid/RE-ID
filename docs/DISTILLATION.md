@@ -77,6 +77,8 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `data.label_map` | null | path of a `label_map.json` (section 6): labels = teacher rows, extra pids dropped; overrides `label_order` / `exclude_pids` |
 | `data.exclude_pids` | `[]` | raw pids dropped from TRAIN before the relabel (section 6) |
 | `data.aug.flip_prob / pad / erase_prob / color_jitter` | 0.5 / 10 / 0.5 / null | teacher-size augmentation, 0 = off |
+| `data.aug.low_res_prob / low_res_px / blur_prob / jpeg_prob` | 0 / [24, 64] / 0 / 0 | what our cameras do to an image: far vehicle, motion blur along the road, compression |
+| `data.internal.root / p / team / occlude_prob` | null / 12 / 3 / 0.3 | our own vehicles in every batch (`docs/INTERNAL_DATASET.md` section 6); null = VeRi only |
 | `teacher.weights`, `teacher.repo` | env `REID_WEIGHTS`, `REID_REPO` | teacher checkpoint and fast-reid clone |
 | `teacher.sanity_images`, `teacher.sanity_min_acc` | 256, 0.5 | label-map guard: teacher top-1 on that many train images must reach the minimum, else abort (0 = skip) |
 | `student.backbone`, `student.source` | osnet_x0_25, auto | torchreid `osnet_*`, timm name or torchvision name; `auto` = osnet -> torchreid else timm |
@@ -86,9 +88,12 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `student.embed_dim` | null | size of the deployed feature, 1..256; null = backbone width |
 | `student.allow_large_embed` | false | lifts the 256 cap |
 | `student.cls_scale` | 64 | 0 = linear classifier, s > 0 (int or float) = `s * cos(feat, W)` (like the teacher's logits) |
-| `loss.weights` | embed 1, relation 1, logit 0.5, id 0.5, triplet 0.5 | per term, 0 = off |
+| `student.internal_scale` | 16 | the same for the second classifier, the one of the internal vehicles |
+| `loss.weights` | embed 1, relation 1, logit 0.5, id 0.5, triplet 0.5 | per term, 0 = off; `circle` is available and off |
 | `loss.embed_kind`, `relation_kind` | cosine, kl | `cosine` / `l2`, `kl` / `mse` |
 | `loss.relation_temp`, `logit_temp` | 0.1, 4.0 | temperatures |
+| `loss.relation_fix` | false | true: pairs on which the labels contradict the teacher are left out of the relation term |
+| `loss.circle_margin`, `circle_scale` | 0.25, 64 | circle loss on cosine similarities |
 | `loss.label_smoothing`, `loss.smoothing` | 0.1, fastreid | `fastreid`: eps/(C-1) on every non-target class (the teacher's training); `torch`: eps/C on all |
 | `loss.triplet_margin / soft / norm` | 0.3 / false / true | batch-hard triplet on L2-normalised features |
 | `train.p`, `train.k` | 16, 4 | identities per batch, images per identity |
@@ -97,6 +102,7 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 | `train.warmup_epochs` (int or float), `warmup_start_factor`, `min_lr` | 5, 0.01, 1e-5 | linear warmup then cosine, per iteration |
 | `train.grad_clip`, `amp`, `teacher_amp` | 0, true, false | AMP is used on cuda only |
 | `eval.every`, `batch`, `workers`, `flip_test`, `teacher_reference` | 5, 128, 4, false, false | VeRi evaluation period (last epoch always), teacher evaluated once at start |
+| `eval.select` | null | metric that chooses `best.pth`: `mAP`, or with internal data `int_tar1` (then the default), `int_tar1_hard`, `int_top1`, `int_top1_hard` |
 | `output.dir`, `log_md`, `tensorboard`, `overwrite` | experiments, experiments/LOG.md, false, false | artifact folder, log line, TensorBoard, replace an existing folder |
 
 ## 5. Losses (`distill/losses.py`)
@@ -104,7 +110,7 @@ e.g. `--set output.log_md=null` to skip the LOG line). Env fallbacks: `VERI_ROOT
 `embed` 1 - cos(projector(f_s), f_t); `relation` row-wise KL(softmax(S_t / T) || softmax(S_s / T)) of batch cosine-similarity matrices (or MSE);
 `logit` T^2 KL(softmax(t / T) || softmax(s / T)), teacher logits = 64 * cos(teacher feature, classifier rows) (the CircleSoftmax similarity without its training margin);
 `id` label-smoothed cross entropy; `triplet` batch-hard on the P x K batch. All terms are computed in float32 (fp16 autocast cannot underflow the
-distance clamp of the triplet loss). The default weights are **untuned starting points**.
+distance clamp of the triplet loss). With internal data, `id` is computed per domain (each with its own classifier) and `logit` on the VeRi images only. The default weights are **untuned starting points**.
 
 ## 6. Label alignment (do this first on the server)
 

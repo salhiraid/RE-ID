@@ -21,6 +21,15 @@ data:
     pad: 10                 # Pad(pad) + RandomCrop
     erase_prob: 0.5         # RandomErasing
     color_jitter: null      # or {prob: 0.5, brightness: 0.15, contrast: 0.15, saturation: 0.1, hue: 0.1}
+    low_res_prob: 0.0       # what our cameras do to an image (distill/data.py CameraEffects): far vehicle, motion blur, compression
+    low_res_px: [24, 64]
+    blur_prob: 0.0
+    jpeg_prob: 0.0
+  internal:                 # our own vehicles next to VeRi (python -m internal_dataset build, docs/INTERNAL_DATASET.md); root null = VeRi only
+    root: null
+    p: 12                   # internal vehicles per batch, train.k images each (added to the p x k VeRi images)
+    team: 3                 # look-alikes of one video put together in a batch
+    occlude_prob: 0.3       # part of the vehicle covered by another vehicle of the same video
 
 teacher:
   weights: null             # FastReID SBS R50-ibn VeRi checkpoint; default: env REID_WEIGHTS
@@ -37,18 +46,22 @@ student:                    # see distill/models.py; num_classes and teacher_dim
   embed_dim: null           # size of the deployed feature, 1..256: GAP -> Linear(C, embed_dim) -> BN neck. null = the backbone width C
   allow_large_embed: false  # true lifts the 256 cap on embed_dim
   cls_scale: 64             # 0 = linear classifier, s > 0 = s * cos(feat, W) like the teacher's logits
+  internal_scale: 16        # the same for the classifier of the internal vehicles (used only with data.internal.root)
 
 loss:                       # distill/losses.py; weight 0 = term off
   weights: {embed: 1.0, relation: 1.0, logit: 0.5, id: 0.5, triplet: 0.5}
   embed_kind: cosine        # cosine | l2
   relation_kind: kl         # kl | mse
   relation_temp: 0.1
+  relation_fix: false       # true: do not copy the teacher's similarity where the labels prove it wrong (look-alikes)
   logit_temp: 4.0
   label_smoothing: 0.1
   smoothing: fastreid       # fastreid (eps/(C-1) on every non-target class, as the teacher's training) | torch (eps/C on all)
   triplet_margin: 0.3
   triplet_soft: false
   triplet_norm: true
+  circle_margin: 0.25       # term `circle` (off unless loss.weights.circle > 0)
+  circle_scale: 64.0
 
 train:
   p: 16                     # identities per batch
@@ -68,6 +81,7 @@ train:
   teacher_amp: false        # also run the teacher in autocast (faster, not bit-identical to the reference)
 
 eval:
+  select: null              # what chooses best.pth: mAP (VeRi) | int_tar1 | int_tar1_hard | int_top1 | int_top1_hard; null = int_tar1 with internal data, else mAP
   every: 5                  # epochs between VeRi query/test evaluations (the last epoch is always evaluated); 0 = never
   batch: 128
   workers: 4
