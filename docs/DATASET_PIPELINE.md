@@ -1,7 +1,7 @@
 # Car Dataset Creation Pipeline — Spec
 
 **Source:** `dataset_creation_pipeline.png` (pipeline) and `eval.png` (evaluation protocol), both in `/home/raidcsal/workspace/`.
-**Owner agent:** `dataset-builder` (Haiku, writes the code). Reviewed by `study-planner`.
+**Owner agent:** `dataset-builder` (Opus, writes the code). Reviewed by `study-planner`.
 **Status:** v0.1 — spec from diagrams and code snippets. Waiting for sample files (see section 8).
 
 ## 1. Inputs (on the remote dataset server)

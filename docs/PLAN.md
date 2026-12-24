@@ -79,7 +79,7 @@ Open dataset candidates (verify license first):
 - **VeRi-776**, **VehicleID**, **VERI-Wild**, **CityFlow-ReID / AI City Challenge** (vehicle re-ID, with multi-camera data)
 - **VRIC**, **VehicleX / synthetic** (optional, for domain gap)
 - **Market-1501 / MSMT17** (person re-ID, optional, for ablation of the training recipe only)
-- **Attribute labels:** check whether VeRi-776 / VehicleID / VERI-Wild provide color and type labels. If not, we need an attribute-labeled source (see section 4).
+- **Attribute labels:** check whether VeRi-776 / VehicleID / VERI-Wild provide color and type labels. If not, we need an attribute-labeled source (see section 4). VeRi-776 does (`colorID`, `typeID` in `train_label.xml`), see `docs/INTERNAL_DATASET.md` section 3.
 
 Work:
 - Unified loader: `image_path`, `pid`, `camid`, `vehicle_format`, `color`, `frame`, `bbox`, `split`.
@@ -135,10 +135,13 @@ Export and latency benchmark on target hardware, integration API, regression tes
 |---|---|---|
 | `study-planner` | Opus | Plans phases, reviews plans, designs experiments, go/no-go |
 | `study-analyst` | Opus | Failure analysis, metric interpretation, ablations |
-| `study-writer` | Haiku | Documents, code, configs, experiment logs from approved specs |
-| `data-handler` | Haiku | Dataset loading, conversion, statistics, splits, leakage checks |
+| `study-writer` | Opus | Documents, code, configs, experiment logs from approved specs |
+| `data-handler` | Opus | Dataset loading, conversion, statistics, splits, leakage checks |
+| `dataset-builder` | Opus | Code that builds the car dataset (`docs/DATASET_PIPELINE.md`) |
+| `dataset-curator` | Opus | Internal training set: build, review, label corrections (`docs/INTERNAL_DATASET.md`) |
+| `reid-trainer` | Opus | Student training with internal data, ablations, model choice |
 
-Flow: Opus decides → Haiku executes → Opus analyses → **you validate at the gate** → next phase.
+Flow: `study-planner` decides → `study-writer` / `data-handler` execute → `study-analyst` analyses → **you validate at the gate** → next phase.
 
 ## 5. Inputs needed from you
 
