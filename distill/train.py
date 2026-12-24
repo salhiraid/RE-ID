@@ -60,7 +60,7 @@ BASE_CONFIG = ROOT / "configs" / "distill" / "base.yaml"
 
 # type of keys whose default is null (types of the others come from base.yaml)
 NULL_TYPES = {"id": str, "device": str, "data.root": str, "data.label_map": str, "student.pretrained_path": str, "teacher.weights": str, "teacher.repo": str,
-              "train.batches_per_epoch": int, "student.embed_dim": int, "data.aug.color_jitter": dict, "output.log_md": str}
+              "train.batches_per_epoch": int, "eval.max_query": int, "eval.max_gallery": int, "student.embed_dim": int, "data.aug.color_jitter": dict, "output.log_md": str}
 NUMBER = {"train.warmup_epochs", "student.cls_scale"}  # default is an int but fractions are fine
 OPEN = {"loss.weights", "data.aug"}  # free dicts, validated by DistillLoss / build_transform
 ENUMS = {"student.source": ("auto", "torchreid", "timm", "torchvision"), "train.optimizer": ("sgd", "adamw"),
@@ -68,7 +68,7 @@ ENUMS = {"student.source": ("auto", "torchreid", "timm", "torchvision"), "train.
 MINIMA = {"seed": 0, "data.num_workers": 0, "teacher.sanity_images": 0, "teacher.sanity_min_acc": 0, "train.p": 2, "train.k": 1,
           "train.epochs": 1, "train.batches_per_epoch": 1, "train.lr": 0, "train.momentum": 0, "train.weight_decay": 0,
           "train.warmup_epochs": 0, "train.warmup_start_factor": 0, "train.min_lr": 0, "train.grad_clip": 0, "student.cls_scale": 0,
-          "eval.every": 0, "eval.batch": 1, "eval.workers": 0, "loss.relation_temp": 1e-6, "loss.logit_temp": 1e-6}
+          "eval.every": 0, "eval.max_query": 1, "eval.max_gallery": 1, "eval.batch": 1, "eval.workers": 0, "loss.relation_temp": 1e-6, "loss.logit_temp": 1e-6}
 
 
 class _Loader(yaml.SafeLoader):
@@ -277,11 +277,13 @@ def _flat(res: dict) -> dict:
     return {"mAP": res["mAP"], **{f"rank{k}": v for k, v in res["CMC"].items()}}
 
 
-def _evaluate(student, cfg: dict, device) -> dict:
+def _evaluate(student, cfg: dict, device) -> tuple[dict, int]:
+    """-> (mAP / rank dict, number of images encoded); eval.max_query / max_gallery evaluate a subset (smoke tests, the sweep preflight)."""
     e = cfg["eval"]
     student.eval()
     try:
-        return _flat(eval_veri.run(student.encode, cfg["data"]["root"], e["batch"], str(device), e["flip_test"], e["workers"]))
+        res = eval_veri.run(student.encode, cfg["data"]["root"], e["batch"], str(device), e["flip_test"], e["workers"], e["max_query"], e["max_gallery"])
+        return _flat(res), res["num_images"]
     finally:
         student.train()
 
@@ -442,7 +444,9 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
 
         writer = SummaryWriter(str(out / "tb"))
 
-    t_start, epochs_run = time.time(), 0
+    t_start, epochs_run, peak_mem, sec_pb, eval_s = time.time(), 0, None, [], []
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     for epoch in range(start_epoch, t["epochs"]):
         if stop_after is not None and epochs_run >= stop_after:
             break
@@ -450,7 +454,7 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
         sampler.set_epoch(epoch)
         torch.manual_seed(cfg["seed"] * 100003 + epoch)  # augmentation (main process) and the loader's worker seeds, per epoch
         gen.manual_seed(cfg["seed"] * 100003 + epoch)
-        sums, lr = {}, 0.0
+        sums, lr, t_first = {}, 0.0, None
         for i, (img, labels, _, _) in enumerate(loader):
             lr = lr_at(epoch * bpe + i, total_it, warm_it, t["lr"], t["min_lr"], t["warmup_start_factor"])
             for g in optimizer.param_groups:
@@ -472,12 +476,19 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
             scaler.update()
             for k, v in parts.items():
                 sums[k] = sums.get(k, 0.0) + v
+            if t_first is None:
+                t_first = time.time() - t0  # the first batch carries the worker start-up and cudnn autotune: not part of the steady speed
         mean = {k: v / bpe for k, v in sums.items()}
         train_s = time.time() - t0
+        spb = (train_s - t_first) / (bpe - 1) if bpe > 1 else train_s
+        sec_pb.append(spb)
         done = epoch + 1
-        ev = None
+        ev, ev_s, ev_n = None, None, None
         if ev_on and (done % cfg["eval"]["every"] == 0 or done == t["epochs"]):
-            ev = _evaluate(student, cfg, device)
+            t_ev = time.time()
+            ev, ev_n = _evaluate(student, cfg, device)
+            ev_s = time.time() - t_ev
+            eval_s.append((ev_s, ev_n))
             if best is None or ev["mAP"] > best["mAP"]:
                 best = {**ev, "epoch": done}
                 save_student(out / "best.pth", student, done, ev)
@@ -486,7 +497,13 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
             save_student(out / "best.pth", student, done, {})  # no eval: best = the latest epoch
         _atomic_save({"student_config": student.student_config, "state_dict": student.state_dict(), "epoch": done, "metrics": ev or {},
                       "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(), "best": best, "teacher_reference": t_ref}, out / "last.pth")
-        entry = {"epoch": done, "lr": lr, "loss": mean, "train_seconds": round(train_s, 2), "eval": ev, "seconds": round(time.time() - t0, 2)}
+        entry = {"epoch": done, "lr": lr, "loss": mean, "train_seconds": round(train_s, 2), "sec_per_batch": round(spb, 4), "eval": ev,
+                 "seconds": round(time.time() - t0, 2)}
+        if ev_s is not None:
+            entry.update(eval_seconds=round(ev_s, 2), eval_images=ev_n)
+        if device.type == "cuda":  # peak allocated memory of this process so far (training + evaluation)
+            peak_mem = round(torch.cuda.max_memory_allocated(device) / 2**20, 1)
+            entry["peak_mem_mib"] = peak_mem
         with open(out / "log.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
         if writer:
@@ -507,7 +524,11 @@ def run(cfg: dict, teacher=None, device=None, resume: bool = False, stop_after: 
                "epochs": t["epochs"], "finished": done >= t["epochs"], "best": best, "teacher_reference": t_ref,
                "label_map": None if train_ds.label_map is None else {"path": str(lm_path), "sha256": train_ds.label_map["sha256"], "n_rows": train_ds.label_map["n_rows"],
                                                                       "excluded_pids": train_ds.label_map["excluded_pids"], "dropped_images": train_ds.dropped_images},
+               "train_images": len(train_ds), "batches_per_epoch": bpe, "sec_per_batch": round(sum(sec_pb) / len(sec_pb), 4) if sec_pb else None,
+               "eval_seconds_per_image": round(sum(s for s, _ in eval_s) / sum(n for _, n in eval_s), 6) if eval_s else None,
                "seconds": round(time.time() - t_start, 1)}
+    if peak_mem is not None:
+        metrics["peak_mem_mib"] = peak_mem
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     if metrics["finished"] and epochs_run > 0 and cfg["output"]["log_md"]:
         _append_log_md(Path(cfg["output"]["log_md"]), cfg, metrics, student.student_config, config_path)

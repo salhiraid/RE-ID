@@ -1,7 +1,8 @@
 """Stand-in for `python -m distill.train` and `python -m problem_extractor.full_eval` in the sweep tests (no torch, starts in milliseconds).
 
-Control directory = env FAKE_CTL: `<id>.mode` (ok | fail_once | oom_once | fail | sleep), `<id>.map` (the reported mAP, default 0.5), `delay` (seconds per
-epoch), `full_eval_<id>.mode` (ok | fail). Every call is appended to FAKE_CTL/calls.jsonl. A finished fake run has the files of a real one
+Control directory = env FAKE_CTL: `<id>.mode` (ok | fail_once | oom_once | fail | sleep; the preflight run of a is `_preflight__a.mode`), `<id>.map` (the
+reported mAP, default 0.5), `<id>.spb` (sec_per_batch, default 0.1), `<id>.peak` (peak_mem_mib, default none), `images` (train images, default 640), `delay`
+(seconds per epoch), `full_eval_<id>.mode` (ok | fail). Every call is appended to FAKE_CTL/calls.jsonl. A finished fake run has the files of a real one
 (log.jsonl, last.pth, best.pth, metrics.json) so the sweep and distill.compare can read them.
 """
 import json
@@ -49,7 +50,8 @@ def train(a, ctl: Path) -> int:
     if mode == "oom_once" and n == 0 or mode == "fail":
         print("torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB" if mode != "fail" else "RuntimeError: boom")
         return 1
-    mAP = float(read(ctl / f"{id_}.map", "0.5"))
+    real = id_.removeprefix("_preflight__")
+    mAP = float(read(ctl / f"{real}.map", "0.5"))
     delay = float(read(ctl / "delay", "0"))
     last = 1 if mode == "fail_once" and n == 0 else 2 if mode == "sleep" else epochs  # epochs written before the crash / the long sleep
     for e in range(done + 1, max(last, done) + 1):
@@ -65,7 +67,10 @@ def train(a, ctl: Path) -> int:
     (out / "best.pth").write_text("x")
     (out / "metrics.json").write_text(json.dumps({
         "id": id_, "student": {"backbone": sets.get("student.backbone", "fake")}, "input_size": [256, 128], "embed_dim": 128, "params": {"total": 1e6, "deploy": 5e5},
-        "epochs_done": epochs, "epochs": epochs, "finished": True, "best": {"mAP": mAP, "rank1": mAP + 0.1, "rank5": mAP + 0.2, "rank10": mAP + 0.3, "epoch": epochs}}))
+        "epochs_done": epochs, "epochs": epochs, "finished": True, "best": {"mAP": mAP, "rank1": mAP + 0.1, "rank5": mAP + 0.2, "rank10": mAP + 0.3, "epoch": epochs},
+        "train_images": int(read(ctl / "images", "640")), "batches_per_epoch": int(sets.get("train.batches_per_epoch", 10)),
+        "sec_per_batch": float(read(ctl / f"{real}.spb", "0.1")), "eval_seconds_per_image": 0.001,
+        **({"peak_mem_mib": float(read(ctl / f"{real}.peak", ""))} if (ctl / f"{real}.peak").is_file() else {})}))
     return 0
 
 

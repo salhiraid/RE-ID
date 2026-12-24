@@ -92,14 +92,19 @@ config, parameter counts and feature size.
 ## 6. Unattended sweep (many runs, GPU pool, vacation mode)
 
 ```bash
-bash scripts/run_sweep.sh --dry-run                                   # plan of configs/distill/sweep.yaml: 19 runs in stages A (128 vs 256 families) B (loss ablations incl. hard_only) C (input size) D (scratch, 64-d)
+bash scripts/run_sweep.sh --dry-run                                   # plan of configs/distill/sweep.yaml: 57 runs, stage O = the OSNet grid (O1 width x embed, O2 losses incl. hard_only = no distillation, O3 input, O4 optimisation, O5 data/init/seeds), then A = other families
+bash scripts/run_sweep.sh --preflight-only --gpus 2 3 --max-hours 60  # tiny real run of EVERY config + time estimate per run / stage: experiments/preflight.md
 nohup bash scripts/run_sweep.sh --gpus 2 3 --max-hours 60 --top 3 --full-eval-config <fe_config.yaml> --work <fe_work> > logs/sweep_main.out 2>&1 &
-cat experiments/sweep_status.md                                       # live table; the launch command is at its top
+cat experiments/sweep_status.md                                       # live table; launch command + preflight summary at its top
+python -m distill.compare_osnet --plots                               # experiments/osnet_report.md: ranking, per-axis deltas, what matters (noise threshold), Pareto, missing runs
 ```
+**The first thing the sweep does is the preflight** (a 4-batch training + subset VeRi evaluation of every run to be started, in parallel over the GPUs): a failing run is `preflight failed: <reason>` and skipped, all failing = stop,
+`--preflight-strict` = any failure stops, `--no-preflight` skips it (use on a rerun). It prints the estimated hours per run, per stage (cumulative) and in total, and which stages fit into `--max-hours`.
 Needs `experiments/label_map.json` (step 1) and, for ImageNet init, `models/pretrained/<backbone>.pth` or `models/<backbone>_imagenet.pth` (otherwise the run starts from random weights and the
-status says `scratch (no weights file)`). 60 epochs per run by default (`--epochs`). Finished runs are skipped, runs of another process too (`running elsewhere`), interrupted ones resume: after a reboot or
-`kill` run the SAME command again. One retry after a failure, OOM requeues once at the end, `--max-hours` stops launching. Afterwards `experiments/compare.md` and, with `--top N`, `full_eval` of the N best
-(by VeRi mAP) on the first GPU. Details and what each stage tests: `docs/DISTILLATION.md` section 11 (CPU-tested only).
+status says `scratch (no weights file)`). 60 epochs per run by default (`--epochs`; `epochs30` / `epochs120` are fixed). Select with `--stages O3 A` (prefix `O` = O1..O5), `--only`, `--max-runs N`; `--seed S` repeats runs with another seed
+(measures the noise). Finished runs are skipped, runs of another process too (`running elsewhere`), interrupted ones resume: after a reboot or `kill` run the SAME command again. One retry after a failure, OOM requeues once at the end,
+`--max-hours` stops launching. At the end the sweep writes `experiments/compare.md`, `experiments/osnet_report.md` and, with `--top N`, runs `full_eval` of the N best (by VeRi mAP) on the first GPU.
+Details and what each stage tests: `docs/DISTILLATION.md` section 11 (CPU-tested only).
 
 ## Tests (no GPU, no VeRi)
 

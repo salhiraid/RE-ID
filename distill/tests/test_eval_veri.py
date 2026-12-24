@@ -83,6 +83,27 @@ class PipelineTests(unittest.TestCase):
         np.testing.assert_allclose(flipped, (left + right) / 2, rtol=1e-5)
         self.assertGreater(float(np.abs(flipped - plain).max()), 1e-3)  # the fake images are noisy: the two edges differ
 
+    def test_subset_hand_checked(self):
+        tf = build_transform(train=False)
+        q, g = VeRiDataset(self.root, "query", tf), VeRiDataset(self.root, "test", tf)  # 12 queries (pids 2, 5, 7, 900 x cams 1-3), 24 gallery images
+        same = eval_veri.subset(q, g)
+        self.assertTrue(same[0] is q and same[1] is g)  # nothing asked: unchanged
+        a, b = eval_veri.subset(q, g, 4)  # evenly spaced queries 0, 4, 7, 11: pids 2, 5, 7, 900; every gallery image of those pids
+        self.assertEqual((a.pids, len(b)), ([2, 5, 7, 900], 24))
+        a, b = eval_veri.subset(q, g, 2)  # queries 0 and 11: pids 2 and 900 -> only their 6 + 6 gallery images
+        self.assertEqual((a.pids, sorted(b.pids)), ([2, 900], [2] * 6 + [900] * 6))
+        self.assertTrue(set(b.paths) <= set(g.paths))
+        _, b = eval_veri.subset(q, g, 2, 5)  # cut to 5 evenly spaced of those 12
+        self.assertEqual((len(b), sorted(b.pids)), (5, [2, 2, 900, 900, 900]))
+        _, b = eval_veri.subset(q, g, 2, 40)  # topped up with the other pids as distractors: the whole gallery
+        self.assertEqual((len(b), sorted(set(b.pids))), (24, [2, 5, 7, 900]))
+        a, b = eval_veri.subset(q, g, None, 7)
+        self.assertEqual((len(a), len(b)), (12, 7))
+        r = eval_veri.run(lambda x: x.mean(dim=(2, 3)), self.root, batch=4, max_query=2)
+        self.assertEqual((r["num_queries"], r["num_images"]), (2, 2 + 12))
+        self.assertGreater(r["mAP"], 0.99)
+        self.assertEqual(eval_veri.run(lambda x: x.mean(dim=(2, 3)), self.root, batch=4)["num_images"], 12 + 24)
+
     def test_cli_teacher_with_stub(self):
         from unittest import mock
 

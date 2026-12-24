@@ -72,6 +72,8 @@ eval:
   batch: 128
   workers: 4
   flip_test: false
+  max_query: null           # evaluate a subset: this many evenly spaced queries and the gallery images of their pids (smoke tests, sweep preflight); null = all
+  max_gallery: null         # cap (or top-up with distractors) of that gallery; null = only the images of the selected pids
   teacher_reference: false  # also evaluate the teacher once at the start (written to metrics.json)
 
 output:

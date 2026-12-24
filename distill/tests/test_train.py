@@ -89,6 +89,8 @@ class ConfigTests(unittest.TestCase):
             "device": ("tpu", "device must be"),
             "id": ("a/b", "id 'a/b'"),
             "train.warmup_epochs": (999, "warmup_epochs"),
+            "eval.max_query": (0, "eval.max_query must be >= 1"),
+            "eval.max_gallery": ("all", "eval.max_gallery must be int"),
         }
         for key, (value, text) in cases.items():
             with self.subTest(key=key), self.assertRaises(SystemExit) as ctx:
@@ -166,6 +168,24 @@ class TrainRunTests(unittest.TestCase):
                 row = (Path(tmp) / "LOG.md").read_text().splitlines()[-1]
                 self.assertIn("| t |", row)
                 self.assertIn(name.rsplit("_e", 1)[0] + ", embed " + name.rsplit("_e", 1)[1], row)
+
+    def test_speed_eval_subset_and_memory_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m = self._run(tmp, **{"eval.max_query": 2, "eval.max_gallery": 5})
+            out = Path(tmp) / "exp" / "t"
+            last = [json.loads(x) for x in (out / "log.jsonl").read_text().splitlines()][-1]
+            self.assertEqual(last["eval_images"], 2 + 5)  # 2 queries + a gallery cut to 5 images
+            self.assertGreater(last["sec_per_batch"], 0)
+            self.assertGreater(last["eval_seconds"], 0)
+            self.assertNotIn("peak_mem_mib", last)  # cpu: no CUDA memory statistics
+            self.assertNotIn("peak_mem_mib", m)
+            self.assertEqual((m["train_images"], m["batches_per_epoch"]), (36, 2))  # 6 pids x 3 cameras x 2 images
+            self.assertGreater(m["sec_per_batch"], 0)
+            self.assertGreater(m["eval_seconds_per_image"], 0)
+            self.assertIsNotNone(m["best"]["mAP"])
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run(tmp)  # no subset: 12 queries + 24 gallery images
+            self.assertEqual(json.loads((Path(tmp) / "exp" / "t" / "log.jsonl").read_text().splitlines()[-1])["eval_images"], 12 + 24)
 
     def test_resume_continues_epoch_and_lr(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

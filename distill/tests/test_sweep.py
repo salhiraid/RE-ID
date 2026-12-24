@@ -16,16 +16,21 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from distill import compare, sweep, train
+from distill import compare, preflight, sweep, train
 from distill.tests.helpers import LABELS, make_fake_veri
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE = f"{sys.executable} {Path(__file__).with_name('fake_cmd.py')}"
 SWEEP_YAML = ROOT / "configs" / "distill" / "sweep.yaml"
-EXPECTED = (["osnet_x0_5_e128", "osnet_x0_5_e256", "resnet18_e128", "resnet18_e256", "mobilenetv3_e128", "mobilenetv3_e256", "efficientnet_b0_e128",
-             "efficientnet_b0_e256", "osnet_x0_25_e128"]
-            + [f"osnet_x0_5_e128__{t}" for t in ("hard_only", "distill_only", "no_logit", "no_relation", "no_embed", "all_x2", "in256x256", "in128x64", "scratch")]
-            + ["osnet_x0_5_e64"])
+O = ["osnet_x0_5_e128", "osnet_x0_5_e256", "osnet_x0_5_e64", "osnet_x0_25_e128", "osnet_x0_25_e64", "osnet_x0_75_e128", "osnet_x0_75_e256", "osnet_x1_0_e128", "osnet_x1_0_e256"]
+B = "osnet_x0_5_e128__"
+O += [B + t for t in ("hard_only", "distill_only", "no_logit", "no_relation", "no_embed", "embed_only", "relation_only", "logit_only", "all_x2", "id1_tri1", "no_triplet", "no_id",
+                      "embed_l2", "relation_mse", "relation_temp0.05", "relation_temp0.2", "logit_temp2", "logit_temp8", "smoothing_torch",
+                      "in256x256", "in224x112", "in128x64", "in64x32",
+                      "lr0.1", "lr0.02", "adamw_3e-4", "adamw_1e-3", "wd1e-4", "wd1e-3", "pk8x8", "pk32x4", "grad_clip1", "epochs30", "epochs120", "no_amp",
+                      "no_erase", "no_flip", "color_jitter", "scratch", "teacher_amp", "s1", "s2")]
+EXPECTED = O + ["resnet18_e128", "resnet18_e256", "mobilenetv3_e128", "mobilenetv3_e256", "efficientnet_b0_e128", "efficientnet_b0_e256"]
+STAGES = ["O1"] * 9 + ["O2"] * 19 + ["O3"] * 4 + ["O4"] * 12 + ["O5"] * 7 + ["A"] * 6
 
 
 def sets(job) -> dict:
@@ -36,31 +41,74 @@ class PlanTests(unittest.TestCase):
     def test_stages_ids_and_overrides(self):
         jobs = sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/exp", 60, "/tmp/lm.json")
         self.assertEqual([j.id for j in jobs], EXPECTED)
-        self.assertEqual("".join(j.stage for j in jobs), "A" * 9 + "B" * 6 + "C" * 2 + "D" * 2)
+        self.assertEqual([j.stage for j in jobs], STAGES)  # file order = priority: the OSNet grid first, the other families last
         by = {j.id: j for j in jobs}
-        s = sets(by["osnet_x0_5_e128__hard_only"])
+        s = sets(by[B + "hard_only"])
         self.assertEqual([s[f"loss.weights.{k}"] for k in ("embed", "relation", "logit", "id", "triplet")], [0, 0, 0, 1.0, 1.0])
-        self.assertEqual(sets(by["osnet_x0_5_e128__distill_only"])["loss.weights.id"], 0)
-        self.assertEqual(sets(by["osnet_x0_5_e128__all_x2"])["loss.weights.relation"], 2.0)
-        self.assertEqual(sets(by["osnet_x0_5_e128__in128x64"])["student.student_input"], [128, 64])
+        self.assertEqual(sets(by[B + "distill_only"])["loss.weights.id"], 0)
+        self.assertEqual(sets(by[B + "all_x2"])["loss.weights.relation"], 2.0)
+        self.assertEqual(sets(by[B + "in64x32"])["student.student_input"], [64, 32])
+        self.assertEqual((sets(by["osnet_x0_75_e256"])["student.backbone"], sets(by["osnet_x0_75_e256"])["student.embed_dim"]), ("osnet_x0_75", 256))
         for j in jobs:  # every plan entry is a valid train config; the sweep keys are present
             cfg = train.load_config(j.base, dict(j.sets))
             self.assertEqual((cfg["id"], cfg["data"]["label_map"], cfg["output"]["dir"]), (j.id, "/tmp/lm.json", "/tmp/exp"))
-            self.assertEqual((cfg["train"]["epochs"], cfg["train"]["warmup_epochs"]), (60, 5))
-        e64 = train.load_config(by["osnet_x0_5_e64"].base, dict(by["osnet_x0_5_e64"].sets))
-        self.assertEqual((e64["student"]["backbone"], e64["student"]["embed_dim"]), ("osnet_x0_5", 64))
-        self.assertEqual(sets(by["osnet_x0_5_e128__hard_only"])["id"], "osnet_x0_5_e128__hard_only")
+            self.assertEqual(cfg["train"]["epochs"], j.epochs)
+            self.assertEqual((cfg["student"]["embed_dim"] is not None), True)
+        e64 = train.load_config(by["osnet_x0_25_e64"].base, dict(by["osnet_x0_25_e64"].sets))
+        self.assertEqual((e64["student"]["backbone"], e64["student"]["embed_dim"]), ("osnet_x0_25", 64))
+        cfgs = {j.id: train.load_config(j.base, dict(j.sets)) for j in jobs}
+        self.assertEqual(cfgs[B + "adamw_3e-4"]["train"]["optimizer"], "adamw")
+        self.assertEqual((cfgs[B + "pk32x4"]["train"]["p"], cfgs[B + "pk32x4"]["train"]["k"]), (32, 4))
+        self.assertEqual(cfgs[B + "no_amp"]["train"]["amp"], False)
+        self.assertEqual(cfgs[B + "teacher_amp"]["train"]["teacher_amp"], True)
+        self.assertEqual((cfgs[B + "no_erase"]["data"]["aug"]["erase_prob"], cfgs[B + "no_flip"]["data"]["aug"]["flip_prob"]), (0, 0))
+        self.assertEqual(cfgs[B + "color_jitter"]["data"]["aug"]["color_jitter"]["prob"], 0.5)
+        self.assertEqual((cfgs[B + "relation_temp0.05"]["loss"]["relation_temp"], cfgs[B + "smoothing_torch"]["loss"]["smoothing"], cfgs[B + "embed_l2"]["loss"]["embed_kind"]),
+                         (0.05, "torch", "l2"))
+        self.assertEqual((cfgs[B + "s1"]["seed"], cfgs[B + "s2"]["seed"], cfgs["osnet_x0_5_e128"]["seed"]), (1, 2, 0))
 
-    def test_epochs_warmup_cli_sets_filters(self):
+    def test_meta_and_fixed_epochs(self):
+        jobs = {j.id: j for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l")}
+        base = jobs["osnet_x0_5_e128"].meta
+        self.assertEqual({k: base[k] for k in ("stage", "axis", "value", "baseline", "config_id", "seed")}, {"stage": "O1", "axis": "width_embed", "value": "x0.5 e128", "baseline": True,
+                                                                                                           "config_id": "osnet_x0_5_e128", "seed": 0})
+        self.assertEqual(jobs[B + "s2"].meta["config_id"], "osnet_x0_5_e128")
+        self.assertEqual((jobs[B + "s2"].meta["axis"], jobs[B + "s2"].meta["seed"], jobs[B + "s2"].meta["baseline"]), ("seed", 2, False))
+        self.assertEqual(jobs[B + "hard_only"].meta["axis"], "loss")
+        for n, w in (("epochs30", 3), ("epochs120", 5)):  # fixed: --epochs 60 / 7 / --set train.epochs do not apply, warmup follows the fixed value
+            for epochs, cli in ((60, ()), (7, (("train.epochs", 99),))):
+                j = {j.id: j for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", epochs, "/tmp/l", cli_sets=cli)}[B + n]
+                self.assertEqual((sets(j)["train.epochs"], sets(j)["train.warmup_epochs"], j.epochs), (int(n[6:]), w, int(n[6:])))
+        other = {j.id: j for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 20, "/tmp/l")}[B + "lr0.1"]
+        self.assertEqual((other.epochs, sets(other)["train.warmup_epochs"]), (20, 2))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "s.yaml"
+            p.write_text("runs:\n  - {id: a, stage: A, base: osnet_x0_25_e128, fixed: [train.epochs]}\n")
+            with self.assertRaises(SystemExit):  # fixed key without a value
+                sweep.build_plan(p, ROOT, td, 60, "lm")
+
+    def test_seed_stage_prefix_and_max_runs(self):
+        jobs = sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", seed=3)
+        self.assertEqual(len(jobs), 55)  # the two yaml runs that set a seed are dropped
+        self.assertTrue(all(j.id.endswith("__s3") and sets(j)["seed"] == 3 and j.meta["seed"] == 3 for j in jobs))
+        self.assertEqual(jobs[0].id, "osnet_x0_5_e128__s3")
+        self.assertEqual(jobs[0].meta["config_id"], "osnet_x0_5_e128")
+        self.assertEqual({j.stage for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["O"])}, {"O1", "O2", "O3", "O4", "O5"})
+        self.assertEqual([j.id for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["A", "O3"])], [B + t for t in ("in256x256", "in224x112", "in128x64", "in64x32")]
+                         + EXPECTED[-6:])
+        self.assertEqual([j.id for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", max_runs=3)], EXPECTED[:3])
+        self.assertEqual([j.id for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["O2"], max_runs=2)], [B + "hard_only", B + "distill_only"])
+
+    def test_filters(self):
         for n, w in ((120, 5), (60, 5), (20, 2), (9, 0), (2, 0), (1, 0)):
             j = sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", n, "/tmp/l", only=["resnet18_e128"])[0]
             self.assertEqual((sets(j)["train.epochs"], sets(j)["train.warmup_epochs"]), (n, w))
-        jobs = sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["C", "D"], cli_sets=[("data.num_workers", 2)])
-        self.assertEqual(len(jobs), 4)
+        jobs = sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["O3", "O5"], cli_sets=[("data.num_workers", 2)])
+        self.assertEqual(len(jobs), 11)
         self.assertTrue(all(sets(j)["data.num_workers"] == 2 for j in jobs))
-        self.assertEqual([j.id for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["A"], only=["osnet_x0_5_e256", "resnet18_e128"])],
-                         ["resnet18_e128", "osnet_x0_5_e256"][::-1])
-        for bad in (dict(stages=["Z"]), dict(only=["nope"]), dict(stages=["C"], only=["resnet18_e128"])):
+        self.assertEqual([j.id for j in sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", stages=["A"], only=["efficientnet_b0_e256", "resnet18_e128"])],
+                         ["resnet18_e128", "efficientnet_b0_e256"])
+        for bad in (dict(stages=["Z"]), dict(only=["nope"]), dict(stages=["O3"], only=["resnet18_e128"])):
             with self.subTest(bad), self.assertRaises(SystemExit):
                 sweep.build_plan(SWEEP_YAML, ROOT, "/tmp/e", 60, "/tmp/l", **bad)
 
@@ -72,17 +120,19 @@ class PlanTests(unittest.TestCase):
             (root / "models" / "osnet_x0_5_imagenet.pth").write_text("x")
             (root / "models" / "resnet18_imagenet.pth").write_text("x")
             (root / "models" / "pretrained" / "resnet18.pth").write_text("x")  # wins over models/<backbone>_imagenet.pth
+            (root / "models" / "osnet_x0_75_imagenet.pth").write_text("x")
             by = {j.id: j for j in sweep.build_plan(SWEEP_YAML, root, root / "exp", 60, "lm.json")}
             self.assertEqual(sets(by["osnet_x0_5_e256"])["student.pretrained_path"], str((root / "models" / "osnet_x0_5_imagenet.pth").resolve()))
             self.assertNotIn("student.pretrained", sets(by["osnet_x0_5_e256"]))
             self.assertEqual(sets(by["osnet_x0_5_e256"])["data.label_map"], str(root / "lm.json"))
             self.assertIn("imagenet (models/osnet_x0_5_imagenet.pth)", by["osnet_x0_5_e256"].init)
             self.assertEqual(sets(by["resnet18_e128"])["student.pretrained_path"], str((root / "models" / "pretrained" / "resnet18.pth").resolve()))
+            self.assertEqual(sets(by["osnet_x0_75_e128"])["student.pretrained_path"], str((root / "models" / "osnet_x0_75_imagenet.pth").resolve()))  # the backbone of the run
             for missing in ("mobilenetv3_e128", "efficientnet_b0_e256", "osnet_x0_25_e128"):  # no file: random init, never a download
                 self.assertEqual(sets(by[missing])["student.pretrained"], False)
                 self.assertNotIn("student.pretrained_path", sets(by[missing]))
                 self.assertEqual(by[missing].init, "scratch (no weights file)")
-            scratch = by["osnet_x0_5_e128__scratch"]  # the file exists, but this run never uses it
+            scratch = by[B + "scratch"]  # the file exists, but this run never uses it
             self.assertEqual((sets(scratch)["student.pretrained"], "student.pretrained_path" in sets(scratch), scratch.init), (False, False, "scratch"))
 
     def test_bad_sweep_files(self):
@@ -138,8 +188,10 @@ class SchedulerCase(unittest.TestCase):
         p.write_text("runs:\n" + "".join(f"  - {{id: {i}, stage: A, base: {base}}}\n" for i in ids))
         return p
 
+    preflight = False  # the scheduler tests run without the preflight; PreflightTests switch it on
+
     def args(self, *extra) -> list[str]:
-        return ["--sweep", str(self.yaml), "--experiments", str(self.exp), "--logs", str(self.logs), "--label-map", str(self.lm), "--train-cmd", FAKE,
+        return [*([] if self.preflight else ["--no-preflight"]), "--sweep", str(self.yaml), "--experiments", str(self.exp), "--logs", str(self.logs), "--label-map", str(self.lm), "--train-cmd", FAKE,
                 "--full-eval-cmd", FAKE, "--poll-seconds", "0.05", "--refresh-seconds", "0.2", "--epochs", "4", "--gpus", "0", *extra]
 
     def go(self, *extra) -> tuple[int, str]:
@@ -148,12 +200,19 @@ class SchedulerCase(unittest.TestCase):
             code = sweep.main(self.args(*extra))
         return code, buf.getvalue()
 
-    def calls(self, kind="train") -> list[dict]:
+    def all_calls(self) -> list[dict]:
         p = self.ctl / "calls.jsonl"
-        return [c for c in map(json.loads, p.read_text().splitlines()) if c["kind"] == kind] if p.is_file() else []
+        return list(map(json.loads, p.read_text().splitlines())) if p.is_file() else []
+
+    def calls(self, kind="train") -> list[dict]:  # the real runs (not the preflight ones)
+        return [c for c in self.all_calls() if c["kind"] == kind and not c["id"].startswith("_preflight__")]
+
+    def pcalls(self) -> list[dict]:
+        return [c for c in self.all_calls() if c["id"].startswith("_preflight__")]
 
     def status(self) -> dict[str, list[str]]:
-        rows = (self.exp / "sweep_status.md").read_text().splitlines()
+        text = (self.exp / "sweep_status.md").read_text()
+        rows = text.split("## Runs")[-1].splitlines()
         return {r.split(" | ")[0].strip("| "): [c.strip() for c in r.strip("|").split("|")] for r in rows if r.startswith("| ") and not r.startswith(("| id", "| ---"))}
 
     def mode(self, id_, mode):
@@ -177,11 +236,18 @@ class DecisionTests(SchedulerCase):
         self.assertTrue((self.exp / "compare.md").is_file())
         self.assertEqual(len((self.exp / "compare.md").read_text().splitlines()), 2 + 4)
         text = (self.exp / "sweep_status.md").read_text()
-        self.assertIn("-m distill.sweep --sweep", text)  # the launch command at the top
+        self.assertIn("-m distill.sweep", text)  # the launch command at the top
         self.assertIn("--epochs 4", text.split("| id |")[0])
         self.assertFalse(list(self.exp.glob("*.tmp")))
         self.assertFalse(list(self.exp.glob("*/.running")))
         self.assertTrue((self.logs / "a.log").is_file())
+
+    def test_meta_written(self):
+        self.yaml.write_text("runs:\n  - {id: a, stage: O1, base: osnet_x0_25_e128, axis: width_embed, value: x, baseline: true}\n")
+        self.go()
+        meta = json.loads((self.exp / "a" / "sweep_meta.json").read_text())
+        self.assertEqual({k: meta[k] for k in ("stage", "axis", "value", "baseline", "config_id", "seed")}, {"stage": "O1", "axis": "width_embed", "value": "x", "baseline": True,
+                                                                                                           "config_id": "a", "seed": 0})
 
     def test_finished_is_skipped(self):
         (self.exp / "a").mkdir(parents=True)
@@ -355,6 +421,165 @@ class TopTests(SchedulerCase):
             sweep.main(self.args("--top", "2"))
 
 
+class PreflightTests(SchedulerCase):
+    preflight = True
+
+    def test_pass_runs_first_and_cleans_up(self):
+        code, out = self.go()
+        self.assertEqual(code, 0, out)
+        calls = self.all_calls()
+        self.assertEqual([c["id"] for c in calls][:4], [f"_preflight__{i}" for i in "abcd"])  # all preflights before the first real run
+        self.assertEqual([c["id"] for c in calls][4:], list("abcd"))
+        a = self.pcalls()[0]["argv"]
+        for needle in ("train.epochs=1", "train.warmup_epochs=0", "train.batches_per_epoch=4", "eval.every=1", "eval.max_query=100", "eval.max_gallery=800",
+                       "output.log_md=null", "id=_preflight__a", "output.overwrite=true"):
+            self.assertIn(needle, a)
+        self.assertEqual(a[a.index(f"output.dir={self.exp / '_preflight'}") - 1], "--set")
+        self.assertEqual(a[a.index("--config") + 1], str(ROOT / "configs" / "distill" / "osnet_x0_25_e128.yaml"))
+        self.assertIn("student.pretrained=false", a)  # the same overrides as the real run
+        self.assertEqual(a[-2:], ["--device", "cuda"])
+        self.assertFalse((self.exp / "_preflight").exists())
+        self.assertTrue((self.logs / "preflight_a.log").is_file())
+        md = (self.exp / "preflight.md").read_text()
+        self.assertEqual(md.count("| ok |"), 4)
+        self.assertIn("Estimated sweep: 4 runs to do", md)
+        status = (self.exp / "sweep_status.md").read_text()
+        self.assertIn("## Preflight", status)
+        self.assertLess(status.index("## Preflight"), status.index("## Runs"))
+        self.assertIn("Estimated sweep", status)
+        self.assertEqual(self.status()["a"][2], "done")
+        self.assertEqual(len(self.calls()), 4)
+
+    def test_failure_skips_only_that_run(self):
+        (self.ctl / "_preflight__b.mode").write_text("fail")
+        code, out = self.go()
+        self.assertEqual(code, 1)
+        self.assertEqual([r[2] for r in self.status().values()][0], "done")
+        st = self.status()
+        self.assertTrue(st["b"][2].startswith("preflight failed:") and "boom" in st["b"][2], st["b"])
+        self.assertEqual([c["id"] for c in self.calls()], ["a", "c", "d"])  # b is never trained
+        md = (self.exp / "preflight.md").read_text()
+        self.assertIn("FAILED: RuntimeError: boom", md)
+        self.assertIn("1 PREFLIGHT FAILURES", md)
+        self.assertIn("PREFLIGHT: 1 of 4 runs FAILED", out)
+        self.assertFalse((self.exp / "_preflight").exists())
+
+    def test_oom_in_the_preflight_is_a_failure_with_its_reason(self):
+        (self.ctl / "_preflight__a.mode").write_text("oom_once")
+        self.go()
+        self.assertTrue(self.status()["a"][2].startswith("preflight failed: oom: "), self.status()["a"][2])
+        self.assertEqual(len([c for c in self.pcalls() if c["id"] == "_preflight__a"]), 1)  # no retry of a preflight
+
+    def test_strict_aborts_before_training(self):
+        (self.ctl / "_preflight__c.mode").write_text("fail")
+        code, out = self.go("--preflight-strict")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(self.pcalls()), 4)
+        self.assertIn("--preflight-strict", out)
+
+    def test_all_failed_exits_with_a_clear_message(self):
+        for i in "abcd":
+            (self.ctl / f"_preflight__{i}.mode").write_text("fail")
+        code, out = self.go()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("PREFLIGHT FAILED for every run", out)
+
+    def test_preflight_only(self):
+        code, _ = self.go("--preflight-only")
+        self.assertEqual((code, self.calls()), (0, []))
+        self.assertTrue((self.exp / "preflight.md").is_file())
+        self.assertFalse((self.exp / "compare.md").exists())
+        (self.ctl / "_preflight__d.mode").write_text("fail")
+        self.assertEqual(self.go("--preflight-only")[0], 1)
+
+    def test_finished_and_foreign_runs_are_not_preflighted(self):
+        (self.exp / "a").mkdir(parents=True)
+        (self.exp / "a" / "metrics.json").write_text("{}")
+        (self.exp / "b").mkdir()
+        (self.exp / "b" / ".running").write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname()}))
+        self.ps = ["python -m distill.train --config x/c.yaml --set id=c"]
+        self.go()
+        self.assertEqual([c["id"] for c in self.pcalls()], ["_preflight__d"])
+        md = (self.exp / "preflight.md").read_text()
+        self.assertIn("| finished |", md)
+        self.assertEqual(md.count("| running elsewhere |"), 2)
+
+    def test_busy_gpu_means_not_checked_not_failed(self):
+        self.smi.write_text("100\n")
+        code, _ = self.go("--min-free-mib", "12000", "--preflight-wait-seconds", "0.1", "--gpu-wait-seconds", "0.1")
+        self.assertEqual((code, self.pcalls(), self.calls()), (0, [], []))
+        self.assertIn("not checked: gpu 0 busy", (self.exp / "preflight.md").read_text())
+        self.assertEqual({r[2] for r in self.status().values()}, {"skipped: gpu busy"})
+
+    def test_peak_memory_warning_and_max_hours(self):
+        (self.ctl / "a.peak").write_text("30000")
+        (self.ctl / "a.spb").write_text("400")  # 4 epochs x 10 batches x 400 s = 4.4 h per run
+        (self.ctl / "b.spb").write_text("400")
+        self.smi.write_text("20000\n")
+        self.go("--preflight-only", "--min-free-mib", "10000", "--max-hours", "1")
+        md = (self.exp / "preflight.md").read_text()
+        self.assertIn("a: peak 30000 MiB is above the 20000 MiB currently free", md)
+        rows = {ln.split("|")[2].strip(): ln for ln in md.splitlines() if ln.startswith("| ") and ln.split("|")[1].strip().isdigit()}
+        self.assertTrue(rows["a"].rstrip().endswith("| yes |"))  # starts at 0 h
+        self.assertTrue(rows["b"].rstrip().endswith("NO (not started) |"))  # the only GPU is busy for 4.4 h
+        self.assertIn("would not be started", md)
+
+    def test_status_shows_estimates_and_peak(self):
+        (self.ctl / "a.peak").write_text("1234")
+        self.go()
+        row = self.status()["a"]
+        self.assertEqual(row[-2], "1234")  # peak MiB
+
+
+class PreflightMathTests(unittest.TestCase):
+    PF = {"ok": True, "sec_per_batch": 0.5, "train_images": 640, "eval_seconds_per_image": 0.001}
+
+    def test_n_evals(self):
+        self.assertEqual(preflight.n_evals(0, 60, 5), 12)
+        self.assertEqual(preflight.n_evals(0, 12, 5), 3)  # epochs 5, 10 and the last one (12)
+        self.assertEqual(preflight.n_evals(30, 60, 5), 6)
+        self.assertEqual(preflight.n_evals(0, 60, 0), 0)
+
+    def test_estimate(self):
+        e = preflight.estimate(60, 0, 16, 4, None, 5, self.PF)  # 640 // 64 = 10 batches per epoch
+        self.assertEqual(e["bpe"], 10)
+        self.assertAlmostEqual(e["train_s"], 60 * 10 * 0.5)
+        self.assertAlmostEqual(e["eval_s"], 12 * 13257 * 0.001)
+        self.assertAlmostEqual(e["total_s"], 300 + 159.084)
+        r = preflight.estimate(60, 30, 16, 4, 7, 5, self.PF)  # resumed after 30 epochs, batches_per_epoch fixed in the config
+        self.assertAlmostEqual(r["train_s"], 30 * 7 * 0.5)
+        self.assertAlmostEqual(r["eval_s"], 6 * 13257 * 0.001)
+        self.assertEqual(preflight.estimate(60, 60, 16, 4, None, 5, self.PF)["total_s"], 0)
+        self.assertEqual(preflight.estimate(10, 0, 32, 4, None, 5, {**self.PF, "train_images": 10})["bpe"], 1)  # never 0 batches
+
+    def test_schedule(self):
+        self.assertEqual(preflight.schedule([100, 100, 100], 2), [(0, 100), (0, 100), (100, 200)])
+        self.assertEqual(preflight.schedule([100, 50, 10, 10], 2, 120), [(0, 100), (0, 50), (50, 60), (60, 70)])
+        self.assertEqual(preflight.schedule([100, 100, 100], 1, 150), [(0, 100), (100, 200), None])  # starts before the limit, ends after it: still started
+        self.assertEqual(preflight.schedule([], 3), [])
+
+    def test_error_tail(self):
+        self.assertEqual(preflight.error_tail("a\nRuntimeError: bad\nwarning: x\n"), "RuntimeError: bad")
+        self.assertEqual(preflight.error_tail("config error: nope\n"), "config error: nope")
+        self.assertEqual(preflight.error_tail("just text\nmore\n"), "more")
+        self.assertEqual(preflight.error_tail(""), "no output")
+
+    def test_build_stage_table_and_failures(self):
+        jobs = [sweep.Job(f"r{i}", st, epochs=60, p=16, k=4, eval_every=5, pf=dict(self.PF)) for i, st in enumerate(["O1", "O1", "O2", "A"])]
+        jobs[2].pf = {"ok": False, "why": "boom"}
+        jobs[3].pf = {"ok": None, "why": "finished"}
+        text = preflight.build(jobs, 2, max_hours=None, free_mib=None)
+        total = 300 + 159.084
+        self.assertIn(f"2 runs to do, {preflight._h(total * 2)} GPU-hours in total = {preflight._h(total)} h on 2 GPU(s)", text)
+        self.assertIn("**1 PREFLIGHT FAILURES (skipped): r2: boom**", text)
+        stage_rows = [ln for ln in text.splitlines() if ln.startswith(("| O1 ", "| O2 ", "| A "))]
+        self.assertEqual([ln.split("|")[2].strip() for ln in stage_rows], ["2 of 2", "0 of 1", "0 of 1"])
+        self.assertIsNone(jobs[2].est)
+        self.assertEqual(jobs[0].sched, (0.0, total))
+
+
 class CompareRankTests(unittest.TestCase):
     def test_rank_top_ids(self):
         with tempfile.TemporaryDirectory() as td:
@@ -426,6 +651,13 @@ class EndToEnd(unittest.TestCase):
                     self.assertEqual((m["epochs_done"], m["finished"]), (2, True))
                     self.assertTrue((t / "exp" / id_ / "best.pth").is_file() and (t / "exp" / id_ / "last.pth").is_file())
                 self.assertEqual(len((t / "exp" / "compare.md").read_text().splitlines()), 4)
+                pf = (t / "exp" / "preflight.md").read_text()  # the preflight ran first, through the real distill.train
+                self.assertEqual(pf.count("| ok |"), 2, pf)
+                self.assertFalse((t / "exp" / "_preflight").exists())
+                self.assertTrue((t / "logs" / "preflight_hard.log").is_file())
+                self.assertIn("sweep_meta", " ".join(p.name for p in (t / "exp" / "hard").iterdir()))
+                self.assertTrue((t / "exp" / "osnet_report.md").is_file())  # written at the end of the sweep (no baseline run here)
+                self.assertIn("NOT FINISHED, no deltas", (t / "exp" / "osnet_report.md").read_text())
                 (t / "exp" / "distill" / "metrics.json").unlink()  # as if it had been interrupted after its last epoch
                 self.assertEqual(sweep.main(argv), 0, (t / "logs" / "distill.log").read_text()[-2000:])
             log = (t / "logs" / "distill.log").read_text()

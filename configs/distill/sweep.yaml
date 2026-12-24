@@ -1,32 +1,82 @@
 # Unattended sweep (python -m distill.sweep --sweep configs/distill/sweep.yaml, wrapper scripts/run_sweep.sh; docs/DISTILLATION.md "Unattended sweep").
-# One run = id (experiments/<id>/) + base config (configs/distill/<base>.yaml) + `set:` overrides, passed as --set to distill.train. Queue order = stage
-# order (A first), so when time runs out the most important runs are done. The sweep adds id, data.label_map, output.dir, train.epochs / warmup_epochs
-# (--epochs, default 60) and the ImageNet weights file (models/pretrained/<backbone>.pth or models/<backbone>_imagenet.pth, else random init) itself.
-# `init: scratch` = never use ImageNet weights.
+# One run = id (experiments/<id>/) + base config (configs/distill/<base>.yaml) + `set:` overrides, passed as --set to distill.train. Queue order = file order
+# (stage O first: the OSNet grid, then A), so when time runs out the most important runs are done. The sweep adds id, data.label_map, output.dir,
+# train.epochs / warmup_epochs (--epochs, default 60) and the ImageNet weights file (models/pretrained/<backbone>.pth or models/<backbone>_imagenet.pth,
+# else random init) itself. `init: scratch` = never ImageNet weights; `fixed: [train.epochs]` = --epochs does not apply to that key (its `set:` value does);
+# axis / value / baseline / config_id go to experiments/<id>/sweep_meta.json for distill.compare_osnet (config_id = the config a repeat belongs to).
 runs:
-  # A: main comparison, embedding 128 vs 256 over the backbone families (the run id is the config name)
-  - {id: osnet_x0_5_e128, stage: A, base: osnet_x0_5_e128}
-  - {id: osnet_x0_5_e256, stage: A, base: osnet_x0_5_e256}
-  - {id: resnet18_e128, stage: A, base: resnet18_e128}
-  - {id: resnet18_e256, stage: A, base: resnet18_e256}
-  - {id: mobilenetv3_e128, stage: A, base: mobilenetv3_e128}
-  - {id: mobilenetv3_e256, stage: A, base: mobilenetv3_e256}
-  - {id: efficientnet_b0_e128, stage: A, base: efficientnet_b0_e128}
-  - {id: efficientnet_b0_e256, stage: A, base: efficientnet_b0_e256}
-  - {id: osnet_x0_25_e128, stage: A, base: osnet_x0_25_e128}
 
-  # B: loss ablations on osnet_x0_5_e128. hard_only = NO distillation (only the hard-label id + triplet losses, FastReID weights 1 / 1): the baseline
-  - {id: osnet_x0_5_e128__hard_only, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 0, loss.weights.relation: 0, loss.weights.logit: 0, loss.weights.id: 1.0, loss.weights.triplet: 1.0}}
-  - {id: osnet_x0_5_e128__distill_only, stage: B, base: osnet_x0_5_e128, set: {loss.weights.id: 0, loss.weights.triplet: 0}}
-  - {id: osnet_x0_5_e128__no_logit, stage: B, base: osnet_x0_5_e128, set: {loss.weights.logit: 0}}
-  - {id: osnet_x0_5_e128__no_relation, stage: B, base: osnet_x0_5_e128, set: {loss.weights.relation: 0}}
-  - {id: osnet_x0_5_e128__no_embed, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 0}}
-  - {id: osnet_x0_5_e128__all_x2, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 2.0, loss.weights.relation: 2.0}}
+  # O1: width x embedding size (axis width_embed); the baseline osnet_x0_5_e128 is the reference of every delta
+  - {id: osnet_x0_5_e128, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x0.5 e128", baseline: true}
+  - {id: osnet_x0_5_e256, stage: O1, base: osnet_x0_5_e256, axis: width_embed, value: "x0.5 e256"}
+  - {id: osnet_x0_5_e64, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x0.5 e64", set: {student.embed_dim: 64}}
+  - {id: osnet_x0_25_e128, stage: O1, base: osnet_x0_25_e128, axis: width_embed, value: "x0.25 e128 (native)"}
+  - {id: osnet_x0_25_e64, stage: O1, base: osnet_x0_25_e128, axis: width_embed, value: "x0.25 e64", set: {student.embed_dim: 64}}
+  - {id: osnet_x0_75_e128, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x0.75 e128", set: {student.backbone: "osnet_x0_75", student.embed_dim: 128}}
+  - {id: osnet_x0_75_e256, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x0.75 e256", set: {student.backbone: "osnet_x0_75", student.embed_dim: 256}}
+  - {id: osnet_x1_0_e128, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x1.0 e128", set: {student.backbone: "osnet_x1_0", student.embed_dim: 128}}
+  - {id: osnet_x1_0_e256, stage: O1, base: osnet_x0_5_e128, axis: width_embed, value: "x1.0 e256", set: {student.backbone: "osnet_x1_0", student.embed_dim: 256}}
 
-  # C: input size of the student (H x W; the default is [256, 128])
-  - {id: osnet_x0_5_e128__in256x256, stage: C, base: osnet_x0_5_e128, set: {student.student_input: [256, 256]}}
-  - {id: osnet_x0_5_e128__in128x64, stage: C, base: osnet_x0_5_e128, set: {student.student_input: [128, 64]}}
+  # O2: losses on the baseline (axis loss). no distillation: only the hard-label id + triplet losses (FastReID weights 1 / 1): THE baseline of distillation
+  - {id: osnet_x0_5_e128__hard_only, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "hard_only", set: {loss.weights.embed: 0, loss.weights.relation: 0, loss.weights.logit: 0, loss.weights.id: 1.0, loss.weights.triplet: 1.0}}
+  # distillation terms only, no hard labels
+  - {id: osnet_x0_5_e128__distill_only, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "distill_only", set: {loss.weights.id: 0, loss.weights.triplet: 0}}
+  - {id: osnet_x0_5_e128__no_logit, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "no_logit", set: {loss.weights.logit: 0}}
+  - {id: osnet_x0_5_e128__no_relation, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "no_relation", set: {loss.weights.relation: 0}}
+  - {id: osnet_x0_5_e128__no_embed, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "no_embed", set: {loss.weights.embed: 0}}
+  # a single distillation term (+ id + triplet)
+  - {id: osnet_x0_5_e128__embed_only, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "embed_only", set: {loss.weights.relation: 0, loss.weights.logit: 0}}
+  - {id: osnet_x0_5_e128__relation_only, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "relation_only", set: {loss.weights.embed: 0, loss.weights.logit: 0}}
+  - {id: osnet_x0_5_e128__logit_only, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "logit_only", set: {loss.weights.embed: 0, loss.weights.relation: 0}}
+  # stronger distillation
+  - {id: osnet_x0_5_e128__all_x2, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "all_x2", set: {loss.weights.embed: 2.0, loss.weights.relation: 2.0}}
+  # hard-label weights 1 / 1 next to the distillation terms
+  - {id: osnet_x0_5_e128__id1_tri1, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "id1_tri1", set: {loss.weights.id: 1.0, loss.weights.triplet: 1.0}}
+  - {id: osnet_x0_5_e128__no_triplet, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "no_triplet", set: {loss.weights.triplet: 0}}
+  - {id: osnet_x0_5_e128__no_id, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "no_id", set: {loss.weights.id: 0}}
+  # loss variants
+  - {id: osnet_x0_5_e128__embed_l2, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "embed_l2", set: {loss.embed_kind: "l2"}}
+  - {id: osnet_x0_5_e128__relation_mse, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "relation_mse", set: {loss.relation_kind: "mse"}}
+  - {id: osnet_x0_5_e128__relation_temp0.05, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "relation_temp0.05", set: {loss.relation_temp: 0.05}}
+  - {id: osnet_x0_5_e128__relation_temp0.2, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "relation_temp0.2", set: {loss.relation_temp: 0.2}}
+  - {id: osnet_x0_5_e128__logit_temp2, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "logit_temp2", set: {loss.logit_temp: 2.0}}
+  - {id: osnet_x0_5_e128__logit_temp8, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "logit_temp8", set: {loss.logit_temp: 8.0}}
+  - {id: osnet_x0_5_e128__smoothing_torch, stage: O2, base: osnet_x0_5_e128, axis: loss, value: "smoothing_torch", set: {loss.smoothing: "torch"}}
 
-  # D: benefit of the ImageNet initialisation, and a 64-d point
-  - {id: osnet_x0_5_e128__scratch, stage: D, base: osnet_x0_5_e128, init: scratch}
-  - {id: osnet_x0_5_e64, stage: D, base: osnet_x0_5_e128, set: {student.embed_dim: 64}}
+  # O3: student input size (the teacher view is 256x256: never upsample, no size above 256); the baseline is 256x128
+  - {id: osnet_x0_5_e128__in256x256, stage: O3, base: osnet_x0_5_e128, axis: input, value: "256x256", set: {student.student_input: [256, 256]}}
+  - {id: osnet_x0_5_e128__in224x112, stage: O3, base: osnet_x0_5_e128, axis: input, value: "224x112", set: {student.student_input: [224, 112]}}
+  - {id: osnet_x0_5_e128__in128x64, stage: O3, base: osnet_x0_5_e128, axis: input, value: "128x64", set: {student.student_input: [128, 64]}}
+  - {id: osnet_x0_5_e128__in64x32, stage: O3, base: osnet_x0_5_e128, axis: input, value: "64x32", set: {student.student_input: [64, 32]}}
+
+  # O4: optimisation (axis optim); epochs30 / epochs120 fix train.epochs (--epochs does not apply to them), the baseline runs --epochs
+  - {id: osnet_x0_5_e128__lr0.1, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "lr0.1", set: {train.lr: 0.1}}
+  - {id: osnet_x0_5_e128__lr0.02, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "lr0.02", set: {train.lr: 0.02}}
+  - {id: osnet_x0_5_e128__adamw_3e-4, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "adamw_3e-4", set: {train.optimizer: "adamw", train.lr: 0.0003}}
+  - {id: osnet_x0_5_e128__adamw_1e-3, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "adamw_1e-3", set: {train.optimizer: "adamw", train.lr: 0.001}}
+  - {id: osnet_x0_5_e128__wd1e-4, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "wd1e-4", set: {train.weight_decay: 0.0001}}
+  - {id: osnet_x0_5_e128__wd1e-3, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "wd1e-3", set: {train.weight_decay: 0.001}}
+  - {id: osnet_x0_5_e128__pk8x8, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "pk8x8", set: {train.p: 8, train.k: 8}}
+  - {id: osnet_x0_5_e128__pk32x4, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "pk32x4", set: {train.p: 32, train.k: 4}}
+  - {id: osnet_x0_5_e128__grad_clip1, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "grad_clip1", set: {train.grad_clip: 1.0}}
+  - {id: osnet_x0_5_e128__epochs30, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "epochs30", fixed: [train.epochs], set: {train.epochs: 30}}
+  - {id: osnet_x0_5_e128__epochs120, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "epochs120", fixed: [train.epochs], set: {train.epochs: 120}}
+  - {id: osnet_x0_5_e128__no_amp, stage: O4, base: osnet_x0_5_e128, axis: optim, value: "no_amp", set: {train.amp: false}}
+
+  # O5: data augmentation / initialisation (axis data_init); scratch = no ImageNet weights
+  - {id: osnet_x0_5_e128__no_erase, stage: O5, base: osnet_x0_5_e128, axis: data_init, value: "no_erase", set: {data.aug.erase_prob: 0}}
+  - {id: osnet_x0_5_e128__no_flip, stage: O5, base: osnet_x0_5_e128, axis: data_init, value: "no_flip", set: {data.aug.flip_prob: 0}}
+  - {id: osnet_x0_5_e128__color_jitter, stage: O5, base: osnet_x0_5_e128, axis: data_init, value: "color_jitter", set: {data.aug.color_jitter: {"prob": 0.5, "brightness": 0.15, "contrast": 0.15, "saturation": 0.1, "hue": 0.1}}}
+  - {id: osnet_x0_5_e128__scratch, stage: O5, base: osnet_x0_5_e128, axis: data_init, value: "scratch", init: scratch}
+  - {id: osnet_x0_5_e128__teacher_amp, stage: O5, base: osnet_x0_5_e128, axis: data_init, value: "teacher_amp", set: {train.teacher_amp: true}}
+  # the baseline again with other seeds (axis seed): the noise of a single run (skipped when the sweep is started with --seed)
+  - {id: osnet_x0_5_e128__s1, stage: O5, base: osnet_x0_5_e128, axis: seed, value: "seed 1", config_id: osnet_x0_5_e128, set: {seed: 1}}
+  - {id: osnet_x0_5_e128__s2, stage: O5, base: osnet_x0_5_e128, axis: seed, value: "seed 2", config_id: osnet_x0_5_e128, set: {seed: 2}}
+
+  # A: the other backbone families at embedding 128 / 256 (the OSNet report does not cover them; experiments/compare.md does)
+  - {id: resnet18_e128, stage: A, base: resnet18_e128, axis: family, value: "resnet18 e128"}
+  - {id: resnet18_e256, stage: A, base: resnet18_e256, axis: family, value: "resnet18 e256"}
+  - {id: mobilenetv3_e128, stage: A, base: mobilenetv3_e128, axis: family, value: "mobilenetv3 e128"}
+  - {id: mobilenetv3_e256, stage: A, base: mobilenetv3_e256, axis: family, value: "mobilenetv3 e256"}
+  - {id: efficientnet_b0_e128, stage: A, base: efficientnet_b0_e128, axis: family, value: "efficientnet_b0 e128"}
+  - {id: efficientnet_b0_e256, stage: A, base: efficientnet_b0_e256, axis: family, value: "efficientnet_b0 e256"}

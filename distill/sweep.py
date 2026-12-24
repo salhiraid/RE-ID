@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -38,12 +39,13 @@ from pathlib import Path
 
 import yaml
 
-from . import compare, train
+from . import compare, compare_osnet, preflight, train
 
 ROOT = Path(__file__).resolve().parents[1]
 OOM = re.compile(r"out of memory|OutOfMemoryError", re.I)
-RUN_KEYS = {"id", "stage", "base", "set", "init"}
+RUN_KEYS = {"id", "stage", "base", "set", "init", "axis", "value", "baseline", "config_id", "fixed"}
 TERM_GRACE = 30  # seconds between SIGTERM and SIGKILL of a child
+PF = "_preflight__"
 
 
 def say(msg: str) -> None:
@@ -71,6 +73,14 @@ class Job:
     attempt_start: float | None = None
     retried: bool = False
     oom_requeued: bool = False
+    meta: dict = field(default_factory=dict)  # -> experiments/<id>/sweep_meta.json (stage, axis, value, baseline, config_id, seed, init)
+    p: int = 16  # the real run's P x K and batches_per_epoch (null = images // (p * k)) and eval period, for the time estimate
+    k: int = 4
+    bpe_cfg: int | None = None
+    eval_every: int = 5
+    pf: dict | None = None  # preflight result: ok (True / False / None = not checked), why, sec_per_batch, peak_mem_mib, train_images, eval_seconds_per_image, done
+    est: dict | None = None  # estimated seconds of the real run (distill.preflight.estimate)
+    sched: tuple | None = None  # simulated (start, end) seconds
     model: str = ""  # stage E: the student id that is evaluated
     cmd: list = field(default_factory=list)  # stage E: the full command
     env: dict = field(default_factory=dict)  # stage E: extra environment
@@ -100,15 +110,18 @@ def _abs(p, root=ROOT) -> Path:
     return p if p.is_absolute() else Path(root) / p
 
 
-def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experiments/label_map.json", stages=None, only=None, cli_sets=()) -> list[Job]:
-    """sweep.yaml -> [Job] in stage order (every config is loaded and validated here, so a bad override stops the sweep before it starts)."""
+def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experiments/label_map.json", stages=None, only=None, cli_sets=(), seed=None,
+               max_runs=None) -> list[Job]:
+    """sweep.yaml -> [Job] in file (= priority) order. Every config is loaded and validated here, so a bad override stops the sweep before it starts.
+    `fixed: [key]` of a run: --epochs / --set do not apply to that key (its `set:` value does; epochs and warmup follow it). seed: every run gets
+    `seed=S` and the id suffix `__s<S>` (the runs of the yaml that set a seed themselves are dropped). stages: names or prefixes ("O" = O1..O5)."""
     root = Path(root)
     exp = _abs(exp or "experiments", root)
     spec = yaml.safe_load(Path(sweep).read_text(encoding="utf-8")) or {}
     runs = spec.get("runs") if isinstance(spec, dict) else None
     if not isinstance(runs, list) or not runs:
         die(f"{sweep}: needs a non-empty `runs:` list")
-    jobs, seen = [], set()
+    seen = set()
     for r in runs:
         extra = set(r) - RUN_KEYS
         if extra or not {"id", "stage", "base"} <= set(r):
@@ -116,33 +129,52 @@ def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experime
         if r["id"] in seen:
             die(f"{sweep}: duplicate id {r['id']!r}")
         seen.add(r["id"])
+        if set(r.get("fixed") or []) - set(r.get("set") or {}):
+            die(f"{sweep}: run {r['id']!r}: fixed keys {sorted(set(r['fixed']) - set(r.get('set') or {}))} need a value in set:")
+    suffix = f"__s{seed}" if seed is not None else ""
+    runs = [r for r in runs if seed is None or "seed" not in (r.get("set") or {})]
+    stage_names = list(dict.fromkeys(str(r["stage"]) for r in runs))
+    if stages:
+        bad = [x for x in stages if not any(n.startswith(x) for n in stage_names)]
+        if bad:
+            die(f"unknown stage(s) {bad}; the sweep has {stage_names} (a prefix like O selects O1..O5)")
+        runs = [r for r in runs if any(str(r["stage"]).startswith(x) for x in stages)]
+    if only:
+        bad = set(only) - {r["id"] + suffix for r in runs}
+        if bad:
+            die(f"--only: unknown id(s) {sorted(bad)} (in the selected stages); ids: {[r['id'] + suffix for r in runs]}")
+        runs = [r for r in runs if r["id"] + suffix in only]
+    runs = runs[:max_runs]
+    if not runs:
+        die("nothing to run")
+    jobs = []
+    for r in runs:
+        over, fixed = dict(r.get("set") or {}), list(r.get("fixed") or [])
         base = _abs(r["base"] if "/" in r["base"] or r["base"].endswith(".yaml") else f"configs/distill/{r['base']}.yaml", root)
-        over = dict(r.get("set") or {})
-        sets = [("id", r["id"]), ("data.label_map", str(_abs(label_map, root))), ("output.dir", str(exp)), ("train.epochs", epochs),
-                ("train.warmup_epochs", min(5, epochs // 10)), *cli_sets, *over.items()]
-        backbone = train.load_config(base, dict(sets))["student"]["backbone"]
+        id_ = r["id"] + suffix
+        ep = over.get("train.epochs", epochs)
+        sets = [("id", id_), ("data.label_map", str(_abs(label_map, root))), ("output.dir", str(exp)), ("train.epochs", ep),
+                ("train.warmup_epochs", min(5, ep // 10)), *([("seed", seed)] if seed is not None else []),
+                *[kv for kv in cli_sets if kv[0] not in fixed], *over.items()]
+        backbone = over.get("student.backbone") or train._read(base).get("student", {}).get("backbone") or train._read(train.BASE_CONFIG)["student"]["backbone"]
         weights = None if r.get("init") == "scratch" else find_weights(backbone, root)
         if weights:
             init, init_sets = f"imagenet ({Path(weights).relative_to(root) if Path(weights).is_relative_to(root) else weights})", [("student.pretrained_path", weights)]
         else:
             init, init_sets = ("scratch" if r.get("init") == "scratch" else "scratch (no weights file)"), [("student.pretrained", False)]
         sets[5:5] = init_sets  # before the CLI and run overrides, which may still replace them
-        train.load_config(base, dict(sets))
-        jobs.append(Job(r["id"], str(r["stage"]), str(base), sets, over, init, epochs))
-    jobs.sort(key=lambda j: j.stage)  # stable: the order inside a stage is the file order
-    if stages:
-        bad = set(stages) - {j.stage for j in jobs}
-        if bad:
-            die(f"unknown stage(s) {sorted(bad)}; the sweep has {sorted({j.stage for j in jobs})}")
-        jobs = [j for j in jobs if j.stage in stages]
-    if only:
-        bad = set(only) - {j.id for j in jobs}
-        if bad:
-            die(f"--only: unknown id(s) {sorted(bad)} (in the selected stages); ids: {[j.id for j in jobs]}")
-        jobs = [j for j in jobs if j.id in only]
-    if not jobs:
-        die("nothing to run")
+        cfg = train.load_config(base, dict(sets))
+        t = cfg["train"]
+        meta = {"id": id_, "stage": str(r["stage"]), "axis": r.get("axis", "other"), "value": r.get("value", id_), "baseline": bool(r.get("baseline", False)),
+                "config_id": r.get("config_id", r["id"]), "seed": cfg["seed"], "init": init}
+        jobs.append(Job(id_, str(r["stage"]), str(base), sets, over, init, t["epochs"], meta=meta, p=t["p"], k=t["k"], bpe_cfg=t["batches_per_epoch"], eval_every=cfg["eval"]["every"]))
     return jobs
+
+
+def write_meta(exp: Path, job: Job) -> None:
+    d = exp / job.id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "sweep_meta.json").write_text(json.dumps(job.meta, indent=1) + "\n", encoding="utf-8")
 
 
 # ---- machine state: gpus, locks, other processes --------------------------------------------------------------------
@@ -272,7 +304,7 @@ def _t(ts) -> str:
 
 
 def plan_table(jobs: list[Job], exp: Path) -> str:
-    rows = ["| # | stage | id | base | overrides | init | existing state |", "|---|---|---|---|---|---|---|"]
+    rows = ["| # | stage | id | base | overrides | epochs | init | existing state |", "|---|---|---|---|---|---|---|---|"]
     lines = ps_lines()
     for i, j in enumerate(jobs, 1):
         st = run_state(exp, j.id)
@@ -281,7 +313,7 @@ def plan_table(jobs: list[Job], exp: Path) -> str:
         if st != "done" and any(runs_id(ln, j.id) for ln in lines):
             st = "running elsewhere"
         over = ", ".join(f"{k}={json.dumps(v)}" for k, v in j.over.items()) or "-"
-        rows.append(f"| {i} | {j.stage} | {j.id} | {Path(j.base).stem} | {over} | {j.init} | {st} |")
+        rows.append(f"| {i} | {j.stage} | {j.id} | {Path(j.base).stem} | {over} | {j.epochs} | {j.init} | {st} |")
     return "\n".join(rows)
 
 
@@ -300,6 +332,7 @@ class Sweep:
         self.deadline = self.start + args.max_hours * 3600 if args.max_hours else None
         self.train_prefix = shlex.split(args.train_cmd) if args.train_cmd else [sys.executable, "-m", "distill.train"]
         self.status_path = exp / "sweep_status.md"
+        self.pf_head = ""  # the preflight summary (stage ETAs, warnings, failures) shown at the top of the status file
 
     # status file
     def save(self) -> None:
@@ -313,14 +346,17 @@ class Sweep:
             f"GPUs {self.gpus}, epochs {self.args.epochs}, min free {self.args.min_free_mib} MiB, max hours {self.args.max_hours or 'none'}, "
             f"label map {self.args.label_map}, logs {self.logs}.", "",
             "Summary: " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())), "",
-            "| id | stage | status | gpu | epoch | best mAP | best R1 | init | started | seconds | note |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+            *(["## Preflight (every run, per-run table in experiments/preflight.md)", "", self.pf_head, ""] if self.pf_head else []),
+            "## Runs", "",
+            "| id | stage | status | gpu | epoch | best mAP | best R1 | init | started | seconds | est h | peak MiB | note |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         rows = []
         for j in self.jobs:
             ep, best = progress(self.exp / (j.model or j.id)) if not j.model else (None, None)
             secs = j.seconds + (now - j.attempt_start if j.attempt_start else 0)
             rows.append(f"| {j.id} | {j.stage} | {j.status} | {'-' if j.gpu is None else j.gpu} | "
                         f"{'-' if ep is None else f'{ep}/{j.epochs}'} | {_pct((best or {}).get('mAP'))} | {_pct((best or {}).get('rank1'))} | "
-                        f"{j.init or '-'} | {_t(j.started)} | {int(secs)} | {j.note.replace('|', '/').replace(chr(10), ' ')} |")
+                        f"{j.init or '-'} | {_t(j.started)} | {int(secs)} | {preflight._h(j.est and j.est['total_s'])} | "
+                        f"{'-' if not (j.pf and j.pf.get('peak_mem_mib')) else int(j.pf['peak_mem_mib'])} | {j.note.replace('|', '/').replace(chr(10), ' ')} |")
         with self.state_lock:
             tmp = self.status_path.with_name(self.status_path.name + ".tmp")
             tmp.write_text("\n".join(head + rows) + "\n", encoding="utf-8")
@@ -385,6 +421,7 @@ class Sweep:
     def run_job(self, job: Job, gpu: int) -> bool:
         """Returns True when the job must be requeued (OOM, once)."""
         if run_state(self.exp, job.id) == "done":
+            write_meta(self.exp, job)
             self.set(job, "done", "finished before (metrics.json exists)")
             return False
         lock = self.exp / job.id / ".running"
@@ -396,6 +433,7 @@ class Sweep:
             self.set(job, "running elsewhere: skipped", "lock file or a distill.train process of this id")
             return False
         try:
+            write_meta(self.exp, job)
             r = self.wait_gpu(job, gpu)
             if r != "ok":
                 self.set(job, {"busy": "skipped: gpu busy", "late": "not started (max-hours)", "stop": "not started (interrupted)"}[r],
@@ -403,7 +441,7 @@ class Sweep:
                 return False
             while True:
                 resume = run_state(self.exp, job.id) == "resume"
-                rc, oom, last = self.launch(job, gpu, resume)
+                rc, oom, last, _ = self.launch(job, gpu, resume)
                 if self.stop.is_set():
                     self.set(job, "interrupted", "terminated by the sweep; resumable")
                     return False
@@ -445,37 +483,143 @@ class Sweep:
         self.set(job, "running", f"resumed from epoch {ep}" if resume else ("retry" if job.retried else ""))
         return self.spawn(job, self.train_cmd(job, resume), self.env(gpu), job.id)
 
-    def spawn(self, job: Job, cmd: list, env: dict, log_name: str):
-        """Run cmd with its output appended to logs/sweep/<log_name>.log. -> (exit code, OOM in this attempt's output, last output line)."""
+    def spawn(self, job: Job, cmd: list, env: dict, log_name: str, timeout: float | None = None, account: bool = True):
+        """Run cmd with its output appended to logs/sweep/<log_name>.log. -> (exit code, OOM in this attempt's output, last output line, the output).
+        timeout: SIGKILL after that many seconds (exit code 124). account=False: the time is not added to job.seconds (preflight)."""
         log = self.logs / f"{log_name}.log"
         size = log.stat().st_size if log.exists() else 0
-        job.attempt_start = time.time()
+        t0 = time.time()
+        job.attempt_start = t0 if account else None
         try:
             with open(log, "ab") as f:
                 f.write(f"\n=== {dt.datetime.now():%Y-%m-%d %H:%M:%S} gpu {job.gpu}\n$ {shlex.join(cmd)}\n".encode())
                 f.flush()
                 proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-                rc = self.wait(proc)
+                rc = self.wait(proc, timeout)
         except OSError as exc:
-            return 127, False, f"cannot start: {exc}"
+            return 127, False, f"cannot start: {exc}", ""
         finally:
-            job.seconds += time.time() - job.attempt_start
+            if account:
+                job.seconds += time.time() - t0
             job.attempt_start = None
         tail = log.read_bytes()[size:].decode(errors="replace")
         last = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
-        return rc, bool(OOM.search(tail)), last[:160]
+        return rc, bool(OOM.search(tail)), last[:160], tail
 
-    def wait(self, proc) -> int:
+    def wait(self, proc, timeout: float | None = None) -> int:
+        t0 = time.time()
         while True:
             try:
                 return proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
+                if timeout and time.time() - t0 > timeout:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    return 124
                 if self.stop.is_set():
                     self.stop_at = self.stop_at or time.time()
                     try:
                         os.killpg(proc.pid, signal.SIGTERM if time.time() - self.stop_at < TERM_GRACE else signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+    # preflight
+    def pf_cmd(self, job: Job) -> list[str]:
+        """The command of the real run with a tiny schedule: 1 epoch of a few batches, an evaluation on a subset, own folder experiments/_preflight."""
+        a = self.args
+        sets = [*job.sets, ("id", PF + job.id), ("output.dir", str(self.exp / "_preflight")), ("output.log_md", None), ("train.epochs", 1), ("train.warmup_epochs", 0),
+                ("train.batches_per_epoch", a.preflight_batches), ("eval.every", 1), ("eval.max_query", a.preflight_queries), ("eval.max_gallery", a.preflight_gallery),
+                ("output.overwrite", True)]
+        cmd = [*self.train_prefix, "--config", job.base]
+        for k, v in sets:
+            cmd += ["--set", set_arg(k, v)]
+        return cmd + ["--device", a.device]
+
+    def pf_run(self, job: Job, gpu: int) -> None:
+        a, t0 = self.args, time.time()
+        while True:  # a short version of the GPU gate: a busy GPU means "not checked", never a failure
+            free = gpu_free_mib(gpu)
+            if self.stop.is_set() or free is None or free >= a.min_free_mib:
+                break
+            if time.time() - t0 >= a.preflight_wait_seconds:
+                job.pf = {"ok": None, "why": f"not checked: gpu {gpu} busy ({free} MiB free)"}
+                return
+            self.stop.wait(a.poll_seconds)
+        job.gpu = gpu
+        self.set(job, "preflight")
+        rc, oom, _, tail = self.spawn(job, self.pf_cmd(job), self.env(gpu), f"preflight_{job.id}", a.preflight_timeout, account=False)
+        try:
+            m = json.loads((self.exp / "_preflight" / (PF + job.id) / "metrics.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            m = None
+        if self.stop.is_set():
+            job.pf = {"ok": None, "why": "interrupted"}
+        elif rc == 0 and m and m.get("best"):
+            job.pf = {"ok": True, "why": "", "done": progress(self.exp / job.id)[0] if run_state(self.exp, job.id) == "resume" else 0, "seconds": round(time.time() - t0, 1),
+                      "sec_per_batch": m.get("sec_per_batch") or 0.0, "peak_mem_mib": m.get("peak_mem_mib"), "train_images": m["train_images"],
+                      "eval_seconds_per_image": m.get("eval_seconds_per_image")}
+        else:
+            why = f"timeout after {a.preflight_timeout:g} s" if rc == 124 else preflight.error_tail(tail) if rc else "ran but wrote no evaluated metrics.json"
+            job.pf = {"ok": False, "why": ("oom: " if oom else "") + why, "seconds": round(time.time() - t0, 1)}
+        job.gpu, job.status = None, "queued"
+
+    def preflight(self) -> int | None:
+        """Tiny real run of every run that is going to be started. Returns an exit code when the sweep must not go on (or only the preflight was asked)."""
+        a = self.args
+        shutil.rmtree(self.exp / "_preflight", ignore_errors=True)
+        lines, todo = ps_lines(), []
+        for j in self.jobs:
+            lock = self.exp / j.id / ".running"
+            why = ("finished" if run_state(self.exp, j.id) == "done" else
+                   "running elsewhere" if (lock.is_file() and lock_alive(lock)) or any(runs_id(ln, j.id) for ln in lines) else None)
+            if why:
+                j.pf = {"ok": None, "why": why}
+            else:
+                todo.append(j)
+        say(f"preflight: a tiny real training + evaluation of {len(todo)} runs on {len(self.gpus)} GPU(s) ({a.preflight_batches} batches, "
+            f"{a.preflight_queries} queries); the runs that fail are skipped")
+        pending, lock = collections.deque(todo), threading.Lock()
+
+        def work(gpu):
+            while not self.stop.is_set():
+                with lock:
+                    job = pending.popleft() if pending else None
+                if job is None:
+                    return
+                self.pf_run(job, gpu)
+
+        threads = [threading.Thread(target=work, args=(g,), daemon=True) for g in self.gpus]
+        for t in threads:
+            t.start()
+        for t in threads:
+            while t.is_alive():
+                t.join(0.5)
+        shutil.rmtree(self.exp / "_preflight", ignore_errors=True)
+        if self.stop.is_set():
+            return 130
+        failed = [j for j in todo if j.pf and j.pf["ok"] is False]
+        for j in failed:
+            self.set(j, f"preflight failed: {j.pf['why']}")
+        self.queue = collections.deque(j for j in self.queue if j not in failed)
+        free = [f for f in (gpu_free_mib(g) for g in self.gpus) if f is not None]
+        text = preflight.build(self.jobs, len(self.gpus), a.max_hours, min(free) if free else None)
+        self.pf_head = text.split("\n| # | id |")[0]
+        (self.exp / "preflight.md").write_text("# Sweep preflight\n\n" + text, encoding="utf-8")
+        print(text, flush=True)
+        self.save()
+        if a.preflight_only:
+            return 1 if failed else 0
+        if failed and (a.preflight_strict or len(failed) == len(todo)):
+            say("=" * 100)
+            say(("PREFLIGHT FAILED for every run" if len(failed) == len(todo) else "PREFLIGHT FAILED (--preflight-strict)") + f": {len(failed)} of {len(todo)} runs; nothing is trained. "
+                "See experiments/preflight.md and logs/sweep/preflight_<id>.log")
+            say("=" * 100)
+            return 2
+        if failed:
+            say("=" * 100)
+            say(f"PREFLIGHT: {len(failed)} of {len(todo)} runs FAILED and are skipped: " + ", ".join(j.id for j in failed))
+            say("=" * 100)
+        return None
 
     # phases
     def train_all(self) -> None:
@@ -509,7 +653,7 @@ class Sweep:
                 continue
             j.gpu, j.started = self.gpus[0], time.time()
             self.set(j, "running")
-            rc, _, last = self.spawn(j, j.cmd, self.env(self.gpus[0], **j.env), j.id)
+            rc, _, last, _ = self.spawn(j, j.cmd, self.env(self.gpus[0], **j.env), j.id)
             if self.stop.is_set():
                 self.set(j, "interrupted")
             else:
@@ -530,13 +674,21 @@ class Sweep:
             self.exp.mkdir(parents=True, exist_ok=True)
             self.save()
             ticker.start()
+            if self.args.preflight:
+                code = self.preflight()
+                if code is not None:
+                    return code
             self.train_all()
             self.save()
             if not self.stop.is_set():
                 try:
                     compare.main(["--experiments", str(self.exp), "--md", str(self.exp / "compare.md")])
-                except SystemExit as exc:
+                except (SystemExit, Exception) as exc:
                     say(f"no compare.md: {exc}")
+                try:
+                    compare_osnet.main(["--experiments", str(self.exp), "--out", str(self.exp / "osnet_report.md"), "--plots"])
+                except (SystemExit, Exception) as exc:  # the report must never fail the sweep
+                    say(f"no osnet_report.md: {exc}")
                 if self.args.top:
                     self.full_evals()
         finally:
@@ -544,7 +696,7 @@ class Sweep:
             self.save()
             for s, h in old.items():
                 signal.signal(s, h)
-        failed = [j.id for j in self.jobs if j.status.startswith("failed")]
+        failed = [j.id for j in self.jobs if j.status.startswith(("failed", "preflight failed"))]
         say(("interrupted: " if self.stop.is_set() else "finished: ") + ", ".join(f"{n} {s}" for s, n in collections.Counter(j.status for j in self.jobs).items())
             + f". Status: {self.status_path}")
         return 130 if self.stop.is_set() else 1 if failed else 0
@@ -558,7 +710,9 @@ def main(argv=None) -> int:
     ap.add_argument("--gpus", type=int, nargs="+", help="GPU ids, one job at a time on each (default: all that nvidia-smi reports, else 0)")
     ap.add_argument("--max-hours", type=float, help="stop launching new runs after this many hours (running ones finish)")
     ap.add_argument("--epochs", type=int, default=60, help="train.epochs of every run (default 60; the manual runs use 120); warmup = min(5, epochs // 10)")
-    ap.add_argument("--stages", nargs="+", help="only these stages (A B C D)")
+    ap.add_argument("--stages", nargs="+", help="only these stages (O1 .. O5, A; the prefix O selects O1..O5)")
+    ap.add_argument("--max-runs", type=int, help="only the first N runs of the (filtered) queue")
+    ap.add_argument("--seed", type=int, help="train every run with this seed (id suffix __s<S>); the runs of the yaml that set a seed themselves are dropped")
     ap.add_argument("--only", nargs="+", metavar="ID", help="only these run ids")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the first command, run nothing")
     ap.add_argument("--label-map", default=str(ROOT / "experiments/label_map.json"), help="data.label_map of every run (distill.check_labels --write-map)")
@@ -570,7 +724,12 @@ def main(argv=None) -> int:
     ap.add_argument("--logs", default=str(ROOT / "logs/sweep"), help="folder of the per-run logs")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="extra distill.train override for every run (repeatable)")
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"], help="--device of distill.train (default cuda)")
-    for name, default in (("--poll-seconds", 60.0), ("--gpu-wait-seconds", 6 * 3600.0), ("--refresh-seconds", 30.0)):
+    ap.add_argument("--no-preflight", dest="preflight", action="store_false", help="skip the preflight (a tiny real run of every run before the long one)")
+    ap.add_argument("--preflight-only", action="store_true", help="run only the preflight, write experiments/preflight.md and exit")
+    ap.add_argument("--preflight-strict", action="store_true", help="abort before training when any preflight fails (default: skip only the failed runs)")
+    for name, default, typ in (("--preflight-batches", 4, int), ("--preflight-queries", 100, int), ("--preflight-gallery", 800, int)):
+        ap.add_argument(name, type=typ, default=default, help=f"preflight: {name[12:]} (default {default})")
+    for name, default in (("--preflight-timeout", 900.0), ("--preflight-wait-seconds", 600.0), ("--poll-seconds", 60.0), ("--gpu-wait-seconds", 6 * 3600.0), ("--refresh-seconds", 30.0)):
         ap.add_argument(name, type=float, default=default, help=argparse.SUPPRESS)
     ap.add_argument("--train-cmd", help=argparse.SUPPRESS)  # tests: replaces `python -m distill.train`
     ap.add_argument("--full-eval-cmd", help=argparse.SUPPRESS)  # tests: replaces `python -m problem_extractor.full_eval`
@@ -586,7 +745,7 @@ def main(argv=None) -> int:
             setattr(args, name, str(Path(getattr(args, name)).expanduser().resolve()))
     if not sweep_file.is_file():
         die(f"sweep file {sweep_file} not found")
-    jobs = build_plan(sweep_file, ROOT, exp, args.epochs, args.label_map, args.stages, args.only, list(train.parse_sets(args.set).items()))
+    jobs = build_plan(sweep_file, ROOT, exp, args.epochs, args.label_map, args.stages, args.only, list(train.parse_sets(args.set).items()), args.seed, args.max_runs)
     gpus = args.gpus or default_gpus()
     launch = os.environ.get("SWEEP_LAUNCH") or (f"cd {shlex.quote(os.getcwd())} && PYTHONPATH={shlex.quote(str(ROOT))} {shlex.quote(sys.executable)} -m distill.sweep "
                                               f"{shlex.join(argv if argv is not None else sys.argv[1:])}")

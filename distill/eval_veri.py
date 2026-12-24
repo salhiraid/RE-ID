@@ -66,12 +66,39 @@ def distance_matrix(q_feat, g_feat) -> np.ndarray:
     return (1 - q @ g.T).numpy()
 
 
-def run(encode_fn, data_root, batch=128, device="cpu", flip=False, workers=0) -> dict:
+def _even(n: int, k: int) -> list[int]:
+    """k evenly spaced indices of range(n), ascending (all of them when k >= n)."""
+    return list(range(n)) if k >= n else sorted({int(i) for i in np.linspace(0, n - 1, k).round()})
+
+
+def subset(query: VeRiDataset, gallery: VeRiDataset, max_query=None, max_gallery=None) -> tuple[VeRiDataset, VeRiDataset]:
+    """A small protocol-faithful evaluation set: `max_query` evenly spaced queries; the gallery keeps the images of THEIR pids (so every query still
+    has matches in other cameras; the -1 junk is a distractor, not a match), cut to `max_gallery` images evenly spaced when that is smaller, topped up with
+    evenly spaced other images (distractors) when it is larger. Both None = unchanged."""
+    if max_query is None and max_gallery is None:
+        return query, gallery
+    qi = _even(len(query), max_query or len(query))
+    pids = {query.pids[i] for i in qi}
+    match = [i for i, p in enumerate(gallery.pids) if p in pids]
+    if max_gallery is None:
+        gi = match
+    elif max_gallery <= len(match):
+        gi = [match[i] for i in _even(len(match), max_gallery)]
+    else:
+        rest = [i for i in range(len(gallery)) if gallery.pids[i] not in pids]
+        gi = sorted(match + [rest[i] for i in _even(len(rest), max_gallery - len(match))])
+    pick = lambda ds, idx: VeRiDataset(ds.root, ds.split, ds.transform, items=[(ds.paths[i], ds.pids[i], ds.cams[i]) for i in idx])  # noqa: E731
+    return pick(query, qi), pick(gallery, gi)
+
+
+def run(encode_fn, data_root, batch=128, device="cpu", flip=False, workers=0, max_query=None, max_gallery=None) -> dict:
     tf = build_transform({"size": TEACHER_SIZE}, train=False)
-    query, gallery = VeRiDataset(data_root, "query", tf), VeRiDataset(data_root, "test", tf)
+    query, gallery = subset(VeRiDataset(data_root, "query", tf), VeRiDataset(data_root, "test", tf), max_query, max_gallery)
     dist = distance_matrix(extract_features(encode_fn, query, batch, device, flip, workers),
                            extract_features(encode_fn, gallery, batch, device, flip, workers))
-    return evaluate(dist, query.pids, gallery.pids, query.cams, gallery.cams)
+    res = evaluate(dist, query.pids, gallery.pids, query.cams, gallery.cams)
+    res["num_images"] = len(query) + len(gallery)
+    return res
 
 
 def format_result(r: dict) -> str:
