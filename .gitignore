@@ -10,3 +10,5 @@ models/*.pth
 .venv-models/
 experiments/*/*.pth
 experiments/*/tb/
+logs/
+experiments/*/.running

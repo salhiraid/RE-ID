@@ -89,6 +89,18 @@ REID_WEIGHTS=$PWD/experiments/osnet_x0_5_e128/best.pth REID_DEVICE=cuda python -
 (`full-eval-run` for the rest.) The embedding dimension (128 / 256) is read from the checkpoint; no `REID_REPO` is needed. `python -m distill.export <ckpt>` prints the
 config, parameter counts and feature size.
 
+## 6. Unattended sweep (many runs, GPU pool, vacation mode)
+
+```bash
+bash scripts/run_sweep.sh --dry-run                                   # plan of configs/distill/sweep.yaml: 19 runs in stages A (128 vs 256 families) B (loss ablations incl. hard_only) C (input size) D (scratch, 64-d)
+nohup bash scripts/run_sweep.sh --gpus 2 3 --max-hours 60 --top 3 --full-eval-config <fe_config.yaml> --work <fe_work> > logs/sweep_main.out 2>&1 &
+cat experiments/sweep_status.md                                       # live table; the launch command is at its top
+```
+Needs `experiments/label_map.json` (step 1) and, for ImageNet init, `models/pretrained/<backbone>.pth` or `models/<backbone>_imagenet.pth` (otherwise the run starts from random weights and the
+status says `scratch (no weights file)`). 60 epochs per run by default (`--epochs`). Finished runs are skipped, runs of another process too (`running elsewhere`), interrupted ones resume: after a reboot or
+`kill` run the SAME command again. One retry after a failure, OOM requeues once at the end, `--max-hours` stops launching. Afterwards `experiments/compare.md` and, with `--top N`, `full_eval` of the N best
+(by VeRi mAP) on the first GPU. Details and what each stage tests: `docs/DISTILLATION.md` section 11 (CPU-tested only).
+
 ## Tests (no GPU, no VeRi)
 
 ```bash

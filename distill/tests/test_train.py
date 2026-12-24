@@ -31,6 +31,8 @@ def tiny(tmp, root, name="osnet_x0_25_e128", **extra) -> dict:
 class ConfigTests(unittest.TestCase):
     def test_all_shipped_configs_load_with_inheritance(self):
         for p in sorted(CONFIGS.glob("*.yaml")):
+            if p.name == "sweep.yaml":  # the run list of distill.sweep, not a train config
+                continue
             with self.subTest(config=p.name):
                 cfg = train.load_config(p)
                 self.assertEqual(cfg["id"], p.stem)

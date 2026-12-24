@@ -1,0 +1,32 @@
+# Unattended sweep (python -m distill.sweep --sweep configs/distill/sweep.yaml, wrapper scripts/run_sweep.sh; docs/DISTILLATION.md "Unattended sweep").
+# One run = id (experiments/<id>/) + base config (configs/distill/<base>.yaml) + `set:` overrides, passed as --set to distill.train. Queue order = stage
+# order (A first), so when time runs out the most important runs are done. The sweep adds id, data.label_map, output.dir, train.epochs / warmup_epochs
+# (--epochs, default 60) and the ImageNet weights file (models/pretrained/<backbone>.pth or models/<backbone>_imagenet.pth, else random init) itself.
+# `init: scratch` = never use ImageNet weights.
+runs:
+  # A: main comparison, embedding 128 vs 256 over the backbone families (the run id is the config name)
+  - {id: osnet_x0_5_e128, stage: A, base: osnet_x0_5_e128}
+  - {id: osnet_x0_5_e256, stage: A, base: osnet_x0_5_e256}
+  - {id: resnet18_e128, stage: A, base: resnet18_e128}
+  - {id: resnet18_e256, stage: A, base: resnet18_e256}
+  - {id: mobilenetv3_e128, stage: A, base: mobilenetv3_e128}
+  - {id: mobilenetv3_e256, stage: A, base: mobilenetv3_e256}
+  - {id: efficientnet_b0_e128, stage: A, base: efficientnet_b0_e128}
+  - {id: efficientnet_b0_e256, stage: A, base: efficientnet_b0_e256}
+  - {id: osnet_x0_25_e128, stage: A, base: osnet_x0_25_e128}
+
+  # B: loss ablations on osnet_x0_5_e128. hard_only = NO distillation (only the hard-label id + triplet losses, FastReID weights 1 / 1): the baseline
+  - {id: osnet_x0_5_e128__hard_only, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 0, loss.weights.relation: 0, loss.weights.logit: 0, loss.weights.id: 1.0, loss.weights.triplet: 1.0}}
+  - {id: osnet_x0_5_e128__distill_only, stage: B, base: osnet_x0_5_e128, set: {loss.weights.id: 0, loss.weights.triplet: 0}}
+  - {id: osnet_x0_5_e128__no_logit, stage: B, base: osnet_x0_5_e128, set: {loss.weights.logit: 0}}
+  - {id: osnet_x0_5_e128__no_relation, stage: B, base: osnet_x0_5_e128, set: {loss.weights.relation: 0}}
+  - {id: osnet_x0_5_e128__no_embed, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 0}}
+  - {id: osnet_x0_5_e128__all_x2, stage: B, base: osnet_x0_5_e128, set: {loss.weights.embed: 2.0, loss.weights.relation: 2.0}}
+
+  # C: input size of the student (H x W; the default is [256, 128])
+  - {id: osnet_x0_5_e128__in256x256, stage: C, base: osnet_x0_5_e128, set: {student.student_input: [256, 256]}}
+  - {id: osnet_x0_5_e128__in128x64, stage: C, base: osnet_x0_5_e128, set: {student.student_input: [128, 64]}}
+
+  # D: benefit of the ImageNet initialisation, and a 64-d point
+  - {id: osnet_x0_5_e128__scratch, stage: D, base: osnet_x0_5_e128, init: scratch}
+  - {id: osnet_x0_5_e64, stage: D, base: osnet_x0_5_e128, set: {student.embed_dim: 64}}

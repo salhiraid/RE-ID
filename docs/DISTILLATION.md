@@ -239,6 +239,83 @@ inputs, student shapes for embed_dim 128 / 256, config validation, a 2-epoch smo
 resume, sanity guard, two students with different embed_dim side by side, `distill.compare`, checkpoint -> `encoders.student`), one batch with the real
 teacher checkpoint (575 classes) and the teacher wrapper against `build_reference`.
 
+The unattended sweep (section 11) is verified with a fake `nvidia-smi`, a fake train command and one real 2-run end-to-end on CPU; its GPU pool, OOM handling and the `full_eval` hand-over have never run on the server.
+
 Only on the server: real VeRi-776 numbers (teacher reference, student mAP), the 575 / 576 identity question, GPU speed and AMP, ImageNet-pretrained downloads,
 ONNX export (the `onnx` package is not installed here: the export is untested), and everything about the quality of the default loss weights, learning rates and
 schedule, which are **untuned**.
+
+## 11. Unattended sweep (`distill/sweep.py`, `configs/distill/sweep.yaml`, `scripts/run_sweep.sh`)
+
+**Status: written and tested on CPU only (fake `nvidia-smi`, fake train command, and one real 2-run end-to-end with the stub teacher on a fake VeRi tree). Nothing here has run on the
+real server, with real VeRi, a real GPU or the real teacher.**
+
+One command trains a whole list of configs on a GPU pool, writes `experiments/compare.md` and evaluates the best runs on the problem pipeline:
+```bash
+export VERI_ROOT=/data/VeRi
+python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --write-map experiments/label_map.json     # once (section 6)
+bash scripts/run_sweep.sh --dry-run                                  # the plan: 19 runs, their overrides, weights found, existing state; runs nothing
+nohup bash scripts/run_sweep.sh --gpus 2 3 --max-hours 60 --top 3 \
+    --full-eval-config /home/Raid/Data/fe_config.yaml --work /home/Raid/Data/fe_work > logs/sweep_main.out 2>&1 &     # or in tmux
+```
+Every run is `python -m distill.train --config configs/distill/<base>.yaml --set id=<id> --set data.label_map=<map> --set train.epochs=N
+--set train.warmup_epochs=min(5, N // 10) [--set student.pretrained_path=<file> | --set student.pretrained=false] <the run's overrides> --device cuda`
+with `CUDA_VISIBLE_DEVICES=<gpu>`; there is no yaml per run, `sweep.yaml` holds `id`, `stage`, `base` and `set:` only. **`--epochs` defaults to 60** (the two manual
+runs of the instructions use 120; a manual 120-epoch run is only comparable to the sweep runs at equal epochs, and a stage-A run that the sweep itself has to start trains 60).
+
+### What the stages test (queue order = stage order, so if time runs out the most important ones are done)
+
+| stage | runs | question |
+|---|---|---|
+| **A** main comparison | `osnet_x0_5` / `resnet18` / `mobilenetv3` / `efficientnet_b0` at embed 128 and 256, plus `osnet_x0_25_e128` (ids = config names) | which backbone family and size, and does 256-d beat 128-d? |
+| **B** loss ablations (`osnet_x0_5_e128__<tag>`) | `hard_only` (embed = relation = logit = 0, id = triplet = 1.0: **no distillation, the baseline**), `distill_only` (id = triplet = 0), `no_logit`, `no_relation`, `no_embed`, `all_x2` (embed = relation = 2) | does distillation help at all (compare with `hard_only`), which distillation term matters, are the untuned weights too small? |
+| **C** input size (`osnet_x0_5_e128__in256x256`, `__in128x64`) | `student.student_input` [256, 256] and [128, 64] (default [256, 128]) | accuracy against cost of the input resolution |
+| **D** init and size | `osnet_x0_5_e128__scratch` (no ImageNet weights), `osnet_x0_5_e64` (embed_dim 64) | benefit of the ImageNet initialisation, and a small-size data point |
+
+`hard_only` uses the FastReID weights 1 / 1 for id / triplet (the base config has 0.5 / 0.5 next to the distillation terms), so it is a properly scaled stand-alone hard-label
+training. The teacher still runs in that run (its features are unused). Everything not listed is the base config; the B / C / D runs are compared with `osnet_x0_5_e128` of stage A.
+
+**Pretrained weights are offline.** For every run the sweep looks for `models/pretrained/<backbone>.pth`, then `models/<backbone>_imagenet.pth` (`<backbone>` = `student.backbone`:
+`osnet_x0_5`, `resnet18`, `mobilenetv3_large_100`, `efficientnet_b0`, `osnet_x0_25`) and passes the absolute path as `student.pretrained_path` (which replaces `student.pretrained`: no
+download is attempted). Without a file the run gets `student.pretrained=false` (random init) and `init: scratch (no weights file)` in the status, so a missing file never kills a run
+(but note that those runs are then not comparable with the ImageNet ones: put the files there first; `--dry-run` shows the `init` of every run). `scratch` never uses weights.
+
+### Cost
+
+`runs x epochs x epoch time / number of GPUs`. The epoch time on the server is unknown. Take the epoch time of the first manual run (`log.jsonl`, `train_seconds` + the evaluation every
+5 epochs) and multiply: 19 runs x 60 epochs = 1140 epochs (the bigger students and the 256x256 input are slower than OSNet x0.5; a 5 s difference per epoch adds up to 1.5 h). `--dry-run`
+prints the numbers to multiply. Use `--max-hours H` to bound the time (no new run is started after H hours; the running ones finish), and `--stages A B` or `--only <id> ...` to run a part.
+
+### Behaviour while unattended
+
+- **GPU pool**: one run per GPU; `--gpus 2 3` (default: all that `nvidia-smi` reports, else 0). A run starts when the GPU has `--min-free-mib` (12000) free, polled every minute; after 6 h
+  of waiting the run is `skipped: gpu busy` and the GPU takes the next one. `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so the ids are `nvidia-smi`'s.
+- **Never twice**: a finished run (`experiments/<id>/metrics.json`) is skipped; a run with the lock `experiments/<id>/.running` (pid + host; stale when the pid is dead, a lock of another host is
+  trusted) or a `distill.train` process of that id (`--set id=<id>`, else the stem of `--config`; this is how your manual `osnet_x0_5_e128` / `_e256` are recognised) is
+  `running elsewhere: skipped`. A run with `last.pth` and no `metrics.json` is **resumed** (`--resume`, never `--force-resume`: a changed config makes the run fail with the list of differing
+  keys; this happens when the same run was started by hand with other settings, e.g. 120 epochs: resume that one by hand). A folder without `last.pth` (crash in epoch 1) is restarted
+  (`output.overwrite=true`, which only removes the run's own artifacts).
+- **Failures**: one automatic retry (resume) after a failure, then `failed` (see the note column and `logs/sweep/<id>.log`), the sweep goes on. An OOM in the log (`failed: oom`) requeues the
+  run once at the END of the queue (the other runs may free memory), a second OOM is final.
+- **Stop**: `kill <pid>` or Ctrl-C (SIGTERM / SIGINT): nothing new is launched, the children get SIGTERM (SIGKILL after 30 s), the sweep removes its lock files, writes the status and exits 130.
+  Checkpoints are written every epoch, so nothing is lost beyond the current epoch. `kill -9` leaves stale locks (cleaned by the next start) and orphaned children (caught by the process check).
+- **Resume after a reboot or a stop**: run the same command again. Finished runs are skipped, interrupted ones resume, `full_eval` is resumable (a finished step says so).
+- Per-run logs `logs/sweep/<id>.log` (every attempt appended with its command line), `logs/sweep/full_eval_<id>.log`.
+
+### Reading `experiments/sweep_status.md`
+
+Rewritten atomically after every state change and every 30 s (so `epoch` and `best mAP` of running runs are fresh). The top shows the exact command to rerun, GPUs, epochs, limits and a summary.
+One row per run: `id`, `stage` (E = full evaluation), `status` (`queued`, `waiting for gpu`, `running`, `retrying`, `done`, `failed`, `failed: oom`, `skipped: gpu busy`,
+`running elsewhere: skipped`, `not started (max-hours)`, `interrupted`, `not started (interrupted)`), `gpu`, `epoch` (last epoch in `log.jsonl` / planned), best VeRi mAP and rank-1 so far (percent, evaluated every 5 epochs),
+`init` (`imagenet (<file>)`, `scratch`, `scratch (no weights file)`), start time, seconds (this sweep) and a note (the last output line of a failure, `resumed from epoch k`, the OOM requeue).
+
+### After the training
+
+`experiments/compare.md` (`python -m distill.compare`: every `experiments/*/metrics.json` plus the teacher row). With `--top N --full-eval-config <yaml> --work <dir>` the N plan runs with the best VeRi mAP
+(`distill.compare.rank`; `python -m distill.compare --top N --ids ...` prints the same selection) go one after the other, on the first GPU, through
+`python -m problem_extractor.full_eval --config <yaml> --encoder encoders.student:encode --model-name <id> --work <dir> --device cuda --batch 64 --temporal-problems-only --recovery-direction both`
+with `REID_WEIGHTS=experiments/<id>/best.pth REID_DEVICE=cuda`. A failing evaluation is `failed` in the table and the next one still runs. The full evaluations are not limited by `--max-hours`.
+Exit code: 0 all fine, 1 at least one run or evaluation failed, 130 stopped.
+
+Tests: `distill/tests/test_sweep.py` (plan, dry run, skip / lock / resume decisions, status file, GPU gate with a fake `nvidia-smi`, retry / OOM requeue / max-hours with `distill/tests/fake_cmd.py`,
+SIGTERM, top-N, and two real `distill.train` runs through `distill/tests/stub_train.py`).
