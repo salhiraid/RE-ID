@@ -153,6 +153,7 @@ A 3D tool is closest to the evidence (3D-LENS, 3D-VITAL): the turned picture com
 - **Left and right**: asked in the long question, the model said "nose left" for all 32 rear pictures (16 photos and their mirror images), so half were wrong. The short question for
   the wheel at the far end was right for 31 of 32 rear and 31 of 32 front pictures. The question was chosen on these same photos, so it was
   tried on 20 other front views together with the mirror check: 18 right, 0 wrong, 2 unknown.
+  The complete `describe` step was then right on 11 of 11 rear photos (from the 16 above), 7 of them with the nose to the right.
 
 Verified with drawn vehicles (`internal_dataset/tests/test_photos.py`): the whole workflow, several answers per image and "unknown", restart after a stop, no picture to a foreign server,
 contradicting answers, the page in a real browser, unseen models in validation, the check of generated views, and training batches with a limit on generated views.
