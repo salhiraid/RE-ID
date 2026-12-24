@@ -1,14 +1,15 @@
 """Report over all finished OSNet runs of the sweep (VeRi results only).
 
-    python -m distill.compare_osnet [--experiments experiments] [--out experiments/osnet_report.md] [--plots] [--baseline osnet_x0_5_e128] [--noise 0.5]
+    python -m distill.compare_osnet [--experiments experiments/sweep] [--out experiments/sweep/osnet_report.md] [--plots] [--baseline osnet_x0_5_e128] [--noise 0.5]
 
-Reads experiments/<id>/metrics.json (student backbone osnet*, finished, evaluated), the sweep's experiments/<id>/sweep_meta.json (stage, axis, value, baseline,
-config_id, seed, init; a run without it is axis "other"), experiments/sweep_status.md (missing / failed / skipped runs) and experiments/teacher_reference.json.
+Reads experiments/sweep/<id>/metrics.json (student backbone osnet*, finished, evaluated), the sweep's experiments/sweep/<id>/sweep_meta.json (stage, axis, value, baseline,
+config_id, seed, init; a run without it is axis "other"), experiments/sweep/sweep_status.md (missing / failed / skipped runs) and experiments/sweep/teacher_reference.json (linked by the sweep).
 Sections: 1 ranked table of all runs with the delta to the baseline; 2 one table per axis (baseline row first, best value marked); 3 what matters: per axis
 best / worst value and the spread in mAP points, flagged only when a delta exceeds the noise threshold; 4 the teacher gap; 5 Pareto frontiers (mAP vs deploy
 parameters, mAP vs embedding size; --plots also writes PNGs next to the report when matplotlib is installed); 6 runs that are missing, unfinished or failed.
-Seed noise: the sweep trains the baseline with ONE seed (plus `__s1`, `__s2` repeats at the end of stage O5); runs with the same config_id and different seeds are
+Seed noise: the sweep trains the baseline with ONE seed (plus `__s1`, `__s2` repeats right after stage O1); runs with the same config_id and different seeds are
 averaged in the axis tables. The threshold is --noise (mAP points), default 2 x the standard deviation of the baseline's seeds when it has >= 2, else 0.5.
+Runs with another number of epochs (or scratch instead of ImageNet init) than the baseline are listed apart, without deltas, and do not enter the baseline mean, the noise or the Pareto frontier.
 Single runs are noisy: a delta below the threshold is NOT evidence of an effect.
 """
 from __future__ import annotations
@@ -57,8 +58,16 @@ def load_runs(exp: Path) -> tuple[list[dict], list[str]]:
                      "baseline": bool(meta.get("baseline")), "config_id": meta.get("config_id", m["id"]), "seed": meta.get("seed", cfg.get("seed", 0)),
                      "embed": m.get("embed_dim") or m.get("feat_dim"), "input": f"{h}x{w}", "total": p.get("total"), "deploy": p.get("deploy"),
                      "epoch": best.get("epoch"), "mAP": best["mAP"], "r1": best.get("rank1"), "r5": best.get("rank5"), "r10": best.get("rank10"),
-                     "minutes": (m.get("seconds") or 0) / 60, "init": init, "epochs": m.get("epochs_done")})
+                     "minutes": (m.get("seconds") or 0) / 60, "init": init, "init_kind": "scratch" if str(init).startswith("scratch") else "imagenet",
+                     "epochs": m.get("epochs") or m.get("epochs_done")})
     return runs, skipped
+
+
+def comparable(runs: list[dict], b0: dict | None) -> list[dict]:
+    """The runs that may be compared with the baseline run b0: same number of epochs and same kind of initialisation (a 30-epoch or a scratch run is not a delta)."""
+    if not b0:
+        return list(runs)
+    return [r for r in runs if r["epochs"] == b0["epochs"] and r["init_kind"] == b0["init_kind"]]
 
 
 def groups(runs: list[dict]) -> list[dict]:
@@ -119,7 +128,10 @@ def report(exp: Path, baseline: str = "osnet_x0_5_e128", noise: float | None = N
     runs, unfinished = load_runs(exp)
     if not runs:
         raise SystemExit(f"no finished OSNet run with an evaluation in {exp}/*/metrics.json")
-    gs = groups(runs)
+    b0 = min((r for r in runs if r["id"] == baseline or r["config_id"] == baseline), key=lambda r: (r["seed"], r["id"]), default=None)
+    comp = comparable(runs, b0)
+    other = [r for r in runs if r not in comp]  # other epochs / other initialisation than the baseline: no delta, no noise, no mean
+    gs = groups(comp)
     base = next((g for g in gs if baseline in g["ids"] or g["config_id"] == baseline), None)
     bmap, br1 = (base["mAP"], base["r1"]) if base else (None, None)
     if noise is None:
@@ -131,11 +143,15 @@ def report(exp: Path, baseline: str = "osnet_x0_5_e128", noise: float | None = N
            f"Baseline `{baseline}`: " + (f"mAP {_pt(bmap)} R1 {_pt(br1)}" if base else "NOT FINISHED, no deltas") + f". Noise threshold {noise:.2f} mAP points: {noise_src}. "
            "A single run has seed noise; deltas below the threshold are not evidence of an effect.", ""]
 
-    ranked = sorted(runs, key=lambda r: -r["mAP"])
-    out += ["## 1. All OSNet runs, ranked by mAP", ""]
-    out += _table(["#", "id", "axis", "value", "embed", "input", "params total (M)", "params deploy (M)", "best epoch", "mAP", "R1", "R5", "R10", "dmAP", "dR1", "train min", "init"],
-                  [[i, r["id"], r["axis"], r["value"], r["embed"], r["input"], _m(r["total"]), _m(r["deploy"]), r["epoch"], _pt(r["mAP"]), _pt(r["r1"]), _pt(r["r5"]), _pt(r["r10"]),
-                    _dl(r["mAP"], bmap), _dl(r["r1"], br1), f"{r['minutes']:.0f}", r["init"]] for i, r in enumerate(ranked, 1)])
+    ranked = sorted(comp, key=lambda r: -r["mAP"])
+    out += [f"## 1. OSNet runs comparable with the baseline ({b0['epochs']} epochs, {b0['init_kind']} init), ranked by mAP" if b0 else "## 1. All OSNet runs, ranked by mAP", ""]
+    head = ["#", "id", "axis", "value", "epochs", "embed", "input", "params total (M)", "params deploy (M)", "best epoch", "mAP", "R1", "R5", "R10", "dmAP", "dR1", "train min", "init"]
+    row = lambda i, r, d: [i, r["id"], r["axis"], r["value"], r["epochs"], r["embed"], r["input"], _m(r["total"]), _m(r["deploy"]), r["epoch"], _pt(r["mAP"]), _pt(r["r1"]), _pt(r["r5"]),
+                           _pt(r["r10"]), _dl(r["mAP"], bmap) if d else "n/a", _dl(r["r1"], br1) if d else "n/a", f"{r['minutes']:.0f}", r["init"]]
+    out += _table(head, [row(i, r, True) for i, r in enumerate(ranked, 1)])
+    if other:
+        out += ["", f"### Not comparable with the baseline (other number of epochs or other initialisation): no delta, not in the axis tables, the noise or the Pareto frontier", ""]
+        out += _table(head, [row(i, r, False) for i, r in enumerate(sorted(other, key=lambda r: -r["mAP"]), 1)])
 
     out += ["", "## 2. One table per axis (the baseline first; deltas in points versus the baseline)", ""]
     summary = []
@@ -176,12 +192,12 @@ def report(exp: Path, baseline: str = "osnet_x0_5_e128", noise: float | None = N
                                                           [f"best OSNet `{top['id']}`", _pt(top["mAP"]), _pt(top["r1"]), _pt(top["r5"]), _pt(top["r10"])],
                                                           ["gap (points)", _dl(top["mAP"], t["mAP"]), _dl(top["r1"], cmc.get(1)), _dl(top["r5"], cmc.get(5)), _dl(top["r10"], cmc.get(10))]])
     else:
-        out += ["No experiments/teacher_reference.json (python -m distill.eval_veri --model teacher ... --out experiments/teacher_reference.json)."]
+        out += ["No teacher_reference.json in the sweep folder (python -m distill.eval_veri --model teacher ... --out experiments/teacher_reference.json; the sweep links it)."]
 
     out += ["", "## 5. Pareto frontiers (higher mAP, fewer parameters / smaller embedding)", ""]
     for x, title, fmt in (("deploy", "deploy parameters", _m), ("embed", "embedding size", str)):
         out += [f"mAP vs {title}: non-dominated runs", ""]
-        out += _table(["id", title if x == "embed" else "deploy params (M)", "mAP", "R1"], [[r["id"], fmt(r[x]), _pt(r["mAP"]), _pt(r["r1"])] for r in pareto(runs, x)]) + [""]
+        out += _table(["id", title if x == "embed" else "deploy params (M)", "mAP", "R1"], [[r["id"], fmt(r[x]), _pt(r["mAP"]), _pt(r["r1"])] for r in pareto(comp, x)]) + [""]
     for png in plots or []:
         out += [f"![{Path(png).stem}]({Path(png).name})"]
 
@@ -204,6 +220,7 @@ def plot(exp: Path, out_stem: Path, baseline: str, noise: float | None) -> list[
     except ImportError:
         return []
     runs, _ = load_runs(exp)
+    runs = comparable(runs, min((r for r in runs if r["id"] == baseline or r["config_id"] == baseline), key=lambda r: (r["seed"], r["id"]), default=None))
     gs = groups(runs)
     base = next((g for g in gs if baseline in g["ids"] or g["config_id"] == baseline), None)
     paths = []
@@ -245,7 +262,7 @@ def plot(exp: Path, out_stem: Path, baseline: str, noise: float | None) -> list[
 
 def main(argv=None) -> str:
     ap = argparse.ArgumentParser(prog="python -m distill.compare_osnet", description=__doc__.split("\n")[0])
-    ap.add_argument("--experiments", default="experiments")
+    ap.add_argument("--experiments", default="experiments/sweep", help="the sweep folder (default experiments/sweep)")
     ap.add_argument("--out", help="markdown report (default <experiments>/osnet_report.md)")
     ap.add_argument("--plots", action="store_true", help="also write PNGs next to the report (needs matplotlib)")
     ap.add_argument("--baseline", default="osnet_x0_5_e128")

@@ -8,15 +8,19 @@
 sweep.yaml: `runs:` = a list of {id, stage, base (configs/distill/<base>.yaml or a path), set: {dotted.key: value}, init: scratch (optional)}.
 Each run is `python -m distill.train --config <base> --set id=<id> --set data.label_map=<map> --set train.epochs=N ... --set <run overrides>
 --device cuda` with CUDA_VISIBLE_DEVICES=<gpu>. Stages are queued in order (A first), so when time runs out the most important runs are done.
-ImageNet weights are offline: models/pretrained/<backbone>.pth or models/<backbone>_imagenet.pth is passed as student.pretrained_path, else the run
-starts from random weights (student.pretrained=false, init "scratch (no weights file)"); nothing is ever downloaded.
+ImageNet weights are offline: models/pretrained/<backbone>.pth or models/<backbone>_imagenet.pth is passed as student.pretrained_path. A run whose backbone
+has no such file is SKIPPED (listed loudly with the torchreid download URL); --allow-scratch trains it from random weights instead (init "scratch (no weights
+file)"); `init: scratch` runs always start from random weights. Nothing is ever downloaded.
 
-Per run: finished (metrics.json) -> skipped; lock experiments/<id>/.running (pid + host) or a `distill.train` process of that id -> "running elsewhere:
-skipped"; last.pth without metrics.json -> `--resume`; one retry (resume) after a failure, an OOM in the log requeues the run once at the END of the
-queue; a GPU must have --min-free-mib free (polled every minute, 6 h at most -> "skipped: gpu busy"). --max-hours stops LAUNCHING new runs.
+Per run: finished (metrics.json, also when the process exited non-zero after writing it) -> done, never relaunched or overwritten; lock
+experiments/sweep/<id>/.running (pid + host + cmdline) or a `distill.train` process of that id -> "running elsewhere: skipped"; last.pth without metrics.json ->
+`--resume`; one retry (resume) after a failure; an OOM in the log requeues the run once at the END of the queue; 3 failures with the same non-OOM error within
+10 minutes pause the sweep for 30 minutes (then one more try). A GPU must have --min-free-mib free (auto: 1.3 x the largest preflight peak + 1024, at least
+4096, 12000 before the preflight) BEFORE a run is taken from the queue; when all GPUs stay busy for --gpu-wait-hours the sweep exits with code 3.
+--max-hours stops LAUNCHING new runs. One sweep per experiments folder (experiments/sweep/sweep.lock).
 SIGINT / SIGTERM: stop launching, terminate the children (checkpoints are per epoch, resumable), remove the own locks, exit 130.
-experiments/sweep_status.md is rewritten after every change; logs in logs/sweep/<id>.log. Afterwards experiments/compare.md, and with --top N the N
-best runs (VeRi mAP) go through problem_extractor.full_eval (sequentially on the first GPU). Re-running the same command resumes everything.
+experiments/sweep/sweep_status.md is rewritten after every change; logs in logs/sweep/<id>.log. Afterwards experiments/sweep/compare.md, and with --top N the N
+best runs (VeRi mAP) go through problem_extractor.full_eval (GPU picked and waited for like above). Re-running the same command resumes everything.
 """
 from __future__ import annotations
 
@@ -78,6 +82,8 @@ class Job:
     k: int = 4
     bpe_cfg: int | None = None
     eval_every: int = 5
+    backbone: str = ""
+    skip: str = ""  # why the run is not started at all (no weights file); shown as the status
     pf: dict | None = None  # preflight result: ok (True / False / None = not checked), why, sec_per_batch, peak_mem_mib, train_images, eval_seconds_per_image, done
     est: dict | None = None  # estimated seconds of the real run (distill.preflight.estimate)
     sched: tuple | None = None  # simulated (start, end) seconds
@@ -111,10 +117,11 @@ def _abs(p, root=ROOT) -> Path:
 
 
 def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experiments/label_map.json", stages=None, only=None, cli_sets=(), seed=None,
-               max_runs=None) -> list[Job]:
+               max_runs=None, allow_scratch=False) -> list[Job]:
     """sweep.yaml -> [Job] in file (= priority) order. Every config is loaded and validated here, so a bad override stops the sweep before it starts.
     `fixed: [key]` of a run: --epochs / --set do not apply to that key (its `set:` value does; epochs and warmup follow it). seed: every run gets
-    `seed=S` and the id suffix `__s<S>` (the runs of the yaml that set a seed themselves are dropped). stages: names or prefixes ("O" = O1..O5)."""
+    `seed=S` and the id suffix `__s<S>` (the runs of the yaml that set a seed themselves are dropped). stages: names or prefixes ("O" = O1..O5).
+    A run whose backbone has no weights file (and is not `init: scratch`) gets job.skip unless allow_scratch (then it starts from random weights)."""
     root = Path(root)
     exp = _abs(exp or "experiments", root)
     spec = yaml.safe_load(Path(sweep).read_text(encoding="utf-8")) or {}
@@ -153,8 +160,8 @@ def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experime
         base = _abs(r["base"] if "/" in r["base"] or r["base"].endswith(".yaml") else f"configs/distill/{r['base']}.yaml", root)
         id_ = r["id"] + suffix
         ep = over.get("train.epochs", epochs)
-        sets = [("id", id_), ("data.label_map", str(_abs(label_map, root))), ("output.dir", str(exp)), ("train.epochs", ep),
-                ("train.warmup_epochs", min(5, ep // 10)), *([("seed", seed)] if seed is not None else []),
+        sets = [("id", id_), ("data.label_map", str(_abs(label_map, root))), ("output.dir", str(exp)), ("output.log_md", str(exp / "LOG.md")),
+                ("train.epochs", ep), ("train.warmup_epochs", min(5, ep // 10)), *([("seed", seed)] if seed is not None else []),
                 *[kv for kv in cli_sets if kv[0] not in fixed], *over.items()]
         backbone = over.get("student.backbone") or train._read(base).get("student", {}).get("backbone") or train._read(train.BASE_CONFIG)["student"]["backbone"]
         weights = None if r.get("init") == "scratch" else find_weights(backbone, root)
@@ -162,12 +169,16 @@ def build_plan(sweep, root=ROOT, exp=None, epochs: int = 60, label_map="experime
             init, init_sets = f"imagenet ({Path(weights).relative_to(root) if Path(weights).is_relative_to(root) else weights})", [("student.pretrained_path", weights)]
         else:
             init, init_sets = ("scratch" if r.get("init") == "scratch" else "scratch (no weights file)"), [("student.pretrained", False)]
-        sets[5:5] = init_sets  # before the CLI and run overrides, which may still replace them
+        sets[6:6] = init_sets  # before the CLI and run overrides, which may still replace them
+        skip = ""
+        if not weights and r.get("init") != "scratch" and not allow_scratch:
+            skip = (f"no weights file (expected models/pretrained/{backbone}.pth or models/{backbone}_imagenet.pth)")
+            init = "none (skipped: no weights file)"
         cfg = train.load_config(base, dict(sets))
         t = cfg["train"]
         meta = {"id": id_, "stage": str(r["stage"]), "axis": r.get("axis", "other"), "value": r.get("value", id_), "baseline": bool(r.get("baseline", False)),
-                "config_id": r.get("config_id", r["id"]), "seed": cfg["seed"], "init": init}
-        jobs.append(Job(id_, str(r["stage"]), str(base), sets, over, init, t["epochs"], meta=meta, p=t["p"], k=t["k"], bpe_cfg=t["batches_per_epoch"], eval_every=cfg["eval"]["every"]))
+                "config_id": r.get("config_id", r["id"]), "seed": cfg["seed"], "init": init if not skip else "scratch (no weights file)"}
+        jobs.append(Job(id_, str(r["stage"]), str(base), sets, over, init, t["epochs"], meta=meta, p=t["p"], k=t["k"], bpe_cfg=t["batches_per_epoch"], eval_every=cfg["eval"]["every"], skip=skip, backbone=cfg["student"]["backbone"]))
     return jobs
 
 
@@ -188,20 +199,40 @@ def smi(field_: str) -> list[str] | None:
     return [ln.strip() for ln in p.stdout.splitlines() if ln.strip()] if p.returncode == 0 else []
 
 
+def smi_table() -> dict[int, int] | None:
+    """{GPU index: free MiB} from nvidia-smi; -1 = memory not readable (counts as NOT free, shown as unknown); None = no nvidia-smi; {} = it failed."""
+    lines = smi("index,memory.free")
+    if lines is None:
+        return None
+    out = {}
+    for ln in lines:
+        idx, _, mem = (x.strip() for x in ln.partition(","))
+        if idx.isdigit():
+            try:
+                out[int(idx)] = int(float(mem))
+            except ValueError:
+                out[int(idx)] = -1
+    return out
+
+
 def default_gpus() -> list[int]:
-    lines = smi("index")
-    return [int(x) for x in lines if x.isdigit()] if lines else [0]
+    return sorted(smi_table() or [0])
 
 
 def gpu_free_mib(gpu: int) -> int | None:
-    """Free memory of GPU #gpu in MiB; None = no nvidia-smi (the gate is skipped), 0 = the query failed (counts as busy)."""
-    lines = smi("memory.free")
-    if lines is None:
-        return None
-    try:
-        return int(float(lines[gpu]))
-    except (IndexError, ValueError):
-        return 0
+    """Free memory of GPU #gpu in MiB; None = no nvidia-smi (the gate is skipped); -1 = unknown or missing GPU (never free enough)."""
+    table = smi_table()
+    return None if table is None else table.get(gpu, -1)
+
+
+def validate_gpus(gpus: list[int]) -> None:
+    table = smi_table()
+    if table is None:
+        say("warning: nvidia-smi not found, --gpus cannot be checked and the free-memory gate is off")
+    elif not table:
+        die("nvidia-smi is installed but reports no GPU (or failed)")
+    elif set(gpus) - set(table):
+        die(f"--gpus {sorted(set(gpus) - set(table))} not reported by nvidia-smi (it reports {sorted(table)})")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -214,27 +245,41 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def lock_alive(path: Path) -> bool:
+RUN_NEEDLES = ("distill.train", "distill.sweep")
+
+
+def pid_is(pid: int, needles) -> bool:
+    """Is pid alive, and (when /proc is readable) is its command line one of ours? A pid that was reused after a reboot is not."""
+    if not _pid_alive(pid):
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+    return any(n.encode() in raw for n in needles)
+
+
+def lock_alive(path: Path, needles=RUN_NEEDLES) -> bool:
     try:
         info = json.loads(path.read_text(encoding="utf-8"))
         pid, host = int(info["pid"]), info["host"]
     except (OSError, ValueError, KeyError, TypeError):
         return False  # unreadable = stale
-    return host != socket.gethostname() or _pid_alive(pid)  # another host: cannot tell, trust the lock (delete the file if it is stale)
+    return host != socket.gethostname() or pid_is(pid, needles)  # another host: cannot tell, trust the lock (delete the file if it is stale)
 
 
-def try_lock(path: Path) -> bool:
+def try_lock(path: Path, needles=RUN_NEEDLES) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            if lock_alive(path):
+            if lock_alive(path, needles):
                 return False
             path.unlink(missing_ok=True)
             continue
         with os.fdopen(fd, "w") as f:
-            json.dump({"pid": os.getpid(), "host": socket.gethostname()}, f)
+            json.dump({"pid": os.getpid(), "host": socket.gethostname(), "started": dt.datetime.now().isoformat(timespec="seconds")}, f)
         return True
     return False
 
@@ -258,15 +303,23 @@ def ps_lines() -> list[str]:
         return []
 
 
-def runs_id(line: str, id_: str) -> bool:
-    """Is this command line a `distill.train` run of experiment id_? (`--set id=<id>`, else the stem of `--config`)"""
+def runs_id(line: str, id_: str, exp: Path) -> bool:
+    """Is this command line a `distill.train` run of experiment id_ that writes into the folder exp? (`--set id=<id>`, else the stem of `--config`; the
+    folder is `--set output.dir=`, else the default `experiments` of the repo: a manual run of the same id in another folder is not ours.)"""
     if "distill.train" not in line:
         return False
     m = re.search(r"--set\s+id=(\S+)", line)
     if m:
-        return m.group(1).strip("\"'") == id_
-    m = re.search(r"--config\s+(\S+)", line)
-    return bool(m) and Path(m.group(1)).stem == id_
+        if m.group(1).strip("\"'") != id_:
+            return False
+    else:
+        m = re.search(r"--config\s+(\S+)", line)
+        if not (m and Path(m.group(1)).stem == id_):
+            return False
+    m = re.search(r"--set\s+output\.dir=(\S+)", line)
+    folder = Path(m.group(1).strip("\"'")) if m else Path("experiments")
+    folder = folder if folder.is_absolute() else ROOT / folder
+    return folder.resolve() == Path(exp).resolve()
 
 
 def run_state(exp: Path, id_: str) -> str:
@@ -293,6 +346,41 @@ def progress(d: Path) -> tuple[int, dict | None]:
     return ep, best
 
 
+def weights_report(jobs: list[Job]) -> str:
+    """The pretrained weight files that are missing (runs skipped, or from random weights with --allow-scratch), with the torchreid download URLs; '' when none."""
+    miss: dict[str, list[Job]] = {}
+    for j in jobs:
+        if "no weights file" in j.init and j.backbone:
+            miss.setdefault(j.backbone, []).append(j)
+    if not miss:
+        return ""
+    try:
+        from torchreid.reid.models.osnet import pretrained_urls
+    except Exception:  # torchreid not installed here
+        pretrained_urls = {}
+    n_skip = sum(1 for js in miss.values() for j in js if j.skip)
+    lines = [f"MISSING PRETRAINED WEIGHT FILES: {sum(len(v) for v in miss.values())} runs "
+             + (f"({n_skip} SKIPPED; start with --allow-scratch to train them from random weights instead)" if n_skip else "start from RANDOM weights (--allow-scratch) and are not comparable with the ImageNet runs")]
+    for bb, js in miss.items():
+        how = (f"download {pretrained_urls[bb]}" if bb in pretrained_urls else
+               f"timm / torchvision state dict: on a machine with internet torch.save(timm.create_model('{bb}', pretrained=True).state_dict(), 'models/pretrained/{bb}.pth')")
+        lines.append(f"  - {bb}: put the file at models/pretrained/{bb}.pth or models/{bb}_imagenet.pth ({how}); runs: {', '.join(j.id for j in js)}")
+    return "\n".join(lines)
+
+
+def link_shared(exp: Path, shared: Path) -> None:
+    """Make the files the comparison tools look for visible in the sweep folder: teacher_reference.json (and label_map.json) of the shared experiments folder."""
+    if Path(shared).resolve() == Path(exp).resolve():
+        return
+    for name in ("teacher_reference.json", "label_map.json"):
+        src, dst = Path(shared) / name, Path(exp) / name
+        if src.is_file() and not (dst.exists() or dst.is_symlink()):
+            try:
+                dst.symlink_to(src.resolve())
+            except OSError:
+                shutil.copy2(src, dst)
+
+
 # ---- tables ----------------------------------------------------------------------------------------------------------
 
 def _pct(v) -> str:
@@ -310,8 +398,10 @@ def plan_table(jobs: list[Job], exp: Path) -> str:
         st = run_state(exp, j.id)
         if st == "resume":
             st = f"resume (epoch {progress(exp / j.id)[0]}/{j.epochs})"
-        if st != "done" and any(runs_id(ln, j.id) for ln in lines):
+        if st != "done" and any(runs_id(ln, j.id, exp) for ln in lines):
             st = "running elsewhere"
+        if j.skip and st != "done":
+            st = "SKIPPED: no weights file"
         over = ", ".join(f"{k}={json.dumps(v)}" for k, v in j.over.items()) or "-"
         rows.append(f"| {i} | {j.stage} | {j.id} | {Path(j.base).stem} | {over} | {j.epochs} | {j.init} | {st} |")
     return "\n".join(rows)
@@ -333,6 +423,14 @@ class Sweep:
         self.train_prefix = shlex.split(args.train_cmd) if args.train_cmd else [sys.executable, "-m", "distill.train"]
         self.status_path = exp / "sweep_status.md"
         self.pf_head = ""  # the preflight summary (stage ETAs, warnings, failures) shown at the top of the status file
+        self.min_free = args.min_free_mib  # MiB a GPU needs before a run starts there; "auto" = 12000 until the preflight has measured the peak memory
+        self.min_free_note = "auto: 12000 until the preflight has measured the peak memory" if args.min_free_auto else "--min-free-mib"
+        self.gpu_busy: dict[int, tuple[float, int]] = {}  # gpu -> (busy since, free MiB) while its worker waits for memory
+        self.gave_up = False
+        self.pause_until, self.pause_note, self.fail_log, self.paused_keys = 0.0, "", [], set()  # fail-fast pause of the queue
+        self.weights_note = ""
+        self.pf_dir = exp / "_preflight" / str(os.getpid())
+        self.lock_path = exp / "sweep.lock"
 
     # status file
     def save(self) -> None:
@@ -343,10 +441,11 @@ class Sweep:
             f"Updated {dt.datetime.fromtimestamp(now):%Y-%m-%d %H:%M:%S}, sweep started {dt.datetime.fromtimestamp(self.start):%Y-%m-%d %H:%M:%S}, "
             f"pid {os.getpid()} on {socket.gethostname()}.", "",
             "Launch command (rerun it as it is to resume after a stop or a reboot):", "", f"    {self.launch_text}", "",
-            f"GPUs {self.gpus}, epochs {self.args.epochs}, min free {self.args.min_free_mib} MiB, max hours {self.args.max_hours or 'none'}, "
-            f"label map {self.args.label_map}, logs {self.logs}.", "",
+            f"Experiments folder {self.exp}, GPUs {self.gpus}, epochs {self.args.epochs}, min free {self.min_free} MiB ({self.min_free_note}), "
+            f"max hours {self.args.max_hours or 'none'}, label map {self.args.label_map}, logs {self.logs}.", "",
             "Summary: " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())), "",
-            *(["## Preflight (every run, per-run table in experiments/preflight.md)", "", self.pf_head, ""] if self.pf_head else []),
+            *self.alerts(now),
+            *(["## Preflight (every run, per-run table in <experiments>/preflight.md)", "", self.pf_head, ""] if self.pf_head else []),
             "## Runs", "",
             "| id | stage | status | gpu | epoch | best mAP | best R1 | init | started | seconds | est h | peak MiB | note |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         rows = []
@@ -362,6 +461,21 @@ class Sweep:
             tmp.write_text("\n".join(head + rows) + "\n", encoding="utf-8")
             os.replace(tmp, self.status_path)
 
+    def alerts(self, now: float) -> list[str]:
+        """Lines for the top of the status file: busy GPUs, a paused queue, missing weight files."""
+        out = []
+        busy = dict(self.gpu_busy)
+        if busy:
+            out += [f"- gpu {g} busy ({'free memory unknown' if free < 0 else f'free {free} MiB'}, needs {self.min_free} MiB) since {_t(since)}" for g, (since, free) in sorted(busy.items())]
+            if len(busy) == len(self.gpus):
+                out.append(f"- **all GPUs busy since {_t(min(v[0] for v in busy.values()))}**: the sweep keeps waiting"
+                           + (f" (gives up after --gpu-wait-hours {self.args.gpu_wait_hours:g})" if self.args.gpu_wait_hours else ""))
+        if now < self.pause_until:
+            out.append(f"- **{self.pause_note}**")
+        if self.weights_note:
+            out += ["", self.weights_note]
+        return out + [""] if out else []
+
     def set(self, job: Job, status: str, note: str | None = None) -> None:
         job.status = status
         if note is not None:
@@ -370,16 +484,12 @@ class Sweep:
         self.save()
 
     # queue
-    def next_job(self) -> Job | None:
+    def take(self) -> Job | None:
         with self.cv:
-            while not self.stop.is_set():
-                if self.queue:
-                    self.active += 1
-                    return self.queue.popleft()
-                if self.active == 0:
-                    return None
-                self.cv.wait(1)
-        return None
+            if not self.queue:
+                return None
+            self.active += 1
+            return self.queue.popleft()
 
     def finish(self, job: Job, requeue: bool) -> None:
         with self.cv:
@@ -388,8 +498,58 @@ class Sweep:
             self.active -= 1
             self.cv.notify_all()
 
+    def late(self) -> bool:
+        return self.deadline is not None and time.time() > self.deadline
+
+    def gate(self, gpu: int) -> str:
+        """Wait until GPU `gpu` has min_free MiB free (and the queue is not paused) BEFORE a run is taken from the queue: a run is never discarded because
+        a GPU is busy, the other GPUs keep draining the queue. -> ok | stop | late | gaveup | empty (somebody else took the last run)."""
+        while True:
+            if self.stop.is_set():
+                return "stop"
+            if self.gave_up:
+                return "gaveup"
+            if self.late():
+                return "late"
+            with self.cv:
+                if not self.queue:
+                    return "empty"
+            now = time.time()
+            if now < self.pause_until:
+                self.stop.wait(min(self.args.poll_seconds, self.pause_until - now))
+                continue
+            free = gpu_free_mib(gpu)
+            if free is None or free >= self.min_free:
+                if self.gpu_busy.pop(gpu, None):
+                    say(f"gpu {gpu} is free again")
+                    self.save()
+                return "ok"
+            since = self.gpu_busy.get(gpu, (now, free))[0]
+            if gpu not in self.gpu_busy:
+                say(f"gpu {gpu} busy ({'free memory unknown' if free < 0 else f'{free} MiB free'}, needs {self.min_free}): waiting")
+            self.gpu_busy[gpu] = (since, free)
+            self.save()
+            h = self.args.gpu_wait_hours
+            if h and len(self.gpu_busy) == len(self.gpus) and now - min(v[0] for v in self.gpu_busy.values()) > h * 3600:
+                self.gave_up = True
+                say(f"all GPUs have been busy for more than {h:g} h (--gpu-wait-hours): giving up, nothing is lost, rerun the same command later")
+            self.stop.wait(self.args.poll_seconds)
+
     def worker(self, gpu: int) -> None:
-        while (job := self.next_job()) is not None:
+        while not self.stop.is_set():
+            with self.cv:
+                if not self.queue:
+                    if self.active == 0:
+                        return
+                    self.cv.wait(1)  # a running run may still be requeued (OOM)
+                    continue
+            if self.gate(gpu) != "ok":
+                if self.stop.is_set() or self.gave_up or self.late():
+                    return
+                continue
+            job = self.take()
+            if job is None:
+                continue
             requeue = False
             try:
                 requeue = self.run_job(job, gpu)
@@ -398,35 +558,36 @@ class Sweep:
             finally:
                 self.finish(job, requeue)
 
+    def register_failure(self, job: Job, last: str) -> bool:
+        """Fail fast: 3 final failures in a row with the same non-OOM error within --pause-window seconds (disk full, lost mount) pause the whole queue for
+        --pause-seconds; the 3 runs are retried once after it. Returns True when `job` itself is to be requeued."""
+        now, key = time.time(), re.sub(r"\d+", "#", last)[:80]
+        with self.cv:
+            self.fail_log.append((now, key, job))
+            recent = self.fail_log[-3:]
+            if len(recent) < 3 or len({k for _, k, _ in recent}) != 1 or recent[-1][0] - recent[0][0] > self.args.pause_window or key in self.paused_keys:
+                return False
+            self.paused_keys.add(key)
+            self.pause_until = now + self.args.pause_seconds
+            self.pause_note = (f"PAUSED until {_t(self.pause_until)}: 3 consecutive runs failed with the same error ({last[:100]}); the queue waits "
+                               f"{self.args.pause_seconds / 60:g} min (disk full? lost mount?) and those runs are retried once")
+            say(self.pause_note)
+            for _, _, j in recent[:-1]:
+                j.status, j.note = "queued", "requeued after the pause (same error as its two predecessors)"
+                self.queue.append(j)
+            self.fail_log.clear()
+            return True
+
     # one run
-    def late(self) -> bool:
-        return self.deadline is not None and time.time() > self.deadline
-
-    def wait_gpu(self, job: Job, gpu: int) -> str:
-        t0 = time.time()
-        while True:
-            if self.stop.is_set():
-                return "stop"
-            if self.late():
-                return "late"
-            free = gpu_free_mib(gpu)
-            if free is None or free >= self.args.min_free_mib:
-                return "ok"
-            if time.time() - t0 >= self.args.gpu_wait_seconds:
-                return "busy"
-            if job.status != "waiting for gpu":
-                self.set(job, "waiting for gpu", f"gpu {gpu}: {free} MiB free < {self.args.min_free_mib}")
-            self.stop.wait(self.args.poll_seconds)
-
     def run_job(self, job: Job, gpu: int) -> bool:
-        """Returns True when the job must be requeued (OOM, once)."""
+        """Returns True when the job must be requeued (OOM once, or after a fail-fast pause)."""
         if run_state(self.exp, job.id) == "done":
             write_meta(self.exp, job)
             self.set(job, "done", "finished before (metrics.json exists)")
             return False
         lock = self.exp / job.id / ".running"
         got = try_lock(lock)
-        if got and any(runs_id(ln, job.id) for ln in ps_lines()):
+        if got and any(runs_id(ln, job.id, self.exp) for ln in ps_lines()):
             unlock(lock)
             got = False
         if not got:
@@ -434,10 +595,8 @@ class Sweep:
             return False
         try:
             write_meta(self.exp, job)
-            r = self.wait_gpu(job, gpu)
-            if r != "ok":
-                self.set(job, {"busy": "skipped: gpu busy", "late": "not started (max-hours)", "stop": "not started (interrupted)"}[r],
-                         f"gpu {gpu} stayed below {self.args.min_free_mib} MiB free for {self.args.gpu_wait_seconds / 3600:g} h" if r == "busy" else "")
+            if self.stop.is_set():
+                self.set(job, "not started (interrupted)", "")
                 return False
             while True:
                 resume = run_state(self.exp, job.id) == "resume"
@@ -445,9 +604,10 @@ class Sweep:
                 if self.stop.is_set():
                     self.set(job, "interrupted", "terminated by the sweep; resumable")
                     return False
-                if rc == 0 and (self.exp / job.id / "metrics.json").is_file():
+                if (self.exp / job.id / "metrics.json").is_file():  # finished, whatever the exit code says (a crash at interpreter exit must not rerun / overwrite it)
                     best = progress(self.exp / job.id)[1]
-                    self.set(job, "done", f"best mAP {_pct((best or {}).get('mAP'))} R1 {_pct((best or {}).get('rank1'))}")
+                    self.set(job, "done", f"best mAP {_pct((best or {}).get('mAP'))} R1 {_pct((best or {}).get('rank1'))}" + (f"; exit code {rc} AFTER metrics.json was written" if rc else ""))
+                    self.fail_log.clear()
                     return False
                 why = "oom" if oom else f"exit {rc}"
                 if oom and not job.oom_requeued:
@@ -458,6 +618,9 @@ class Sweep:
                     job.retried = True
                     self.set(job, "retrying", f"after {why}: {last}")
                     continue
+                if not oom and self.register_failure(job, last):
+                    self.set(job, "queued", f"after {why}: {last}; the queue is paused, this run is retried once after the pause")
+                    return True
                 self.set(job, "failed: oom" if oom else "failed", f"{why}: {last}")
                 return False
         finally:
@@ -467,8 +630,8 @@ class Sweep:
         cmd = [*self.train_prefix, "--config", job.base]
         for k, v in job.sets:
             cmd += ["--set", set_arg(k, v)]
-        if not resume:  # a half-written folder without last.pth (crash in epoch 1) and the .running lock are replaced; finished runs never get here
-            cmd += ["--set", "output.overwrite=true"]
+        if not resume and not (self.exp / job.id / "metrics.json").is_file():  # a half-written folder without last.pth (crash in epoch 1) and the .running lock are
+            cmd += ["--set", "output.overwrite=true"]  # replaced; a finished run is never overwritten
         cmd += ["--device", self.args.device]
         return cmd + (["--resume"] if resume else [])
 
@@ -525,9 +688,9 @@ class Sweep:
 
     # preflight
     def pf_cmd(self, job: Job) -> list[str]:
-        """The command of the real run with a tiny schedule: 1 epoch of a few batches, an evaluation on a subset, own folder experiments/_preflight."""
+        """The command of the real run with a tiny schedule: 1 epoch of a few batches, an evaluation on a subset, own folder experiments/_preflight/<sweep pid>."""
         a = self.args
-        sets = [*job.sets, ("id", PF + job.id), ("output.dir", str(self.exp / "_preflight")), ("output.log_md", None), ("train.epochs", 1), ("train.warmup_epochs", 0),
+        sets = [*job.sets, ("id", PF + job.id), ("output.dir", str(self.pf_dir)), ("output.log_md", None), ("train.epochs", 1), ("train.warmup_epochs", 0),
                 ("train.batches_per_epoch", a.preflight_batches), ("eval.every", 1), ("eval.max_query", a.preflight_queries), ("eval.max_gallery", a.preflight_gallery),
                 ("output.overwrite", True)]
         cmd = [*self.train_prefix, "--config", job.base]
@@ -539,17 +702,17 @@ class Sweep:
         a, t0 = self.args, time.time()
         while True:  # a short version of the GPU gate: a busy GPU means "not checked", never a failure
             free = gpu_free_mib(gpu)
-            if self.stop.is_set() or free is None or free >= a.min_free_mib:
+            if self.stop.is_set() or free is None or free >= self.min_free:
                 break
             if time.time() - t0 >= a.preflight_wait_seconds:
-                job.pf = {"ok": None, "why": f"not checked: gpu {gpu} busy ({free} MiB free)"}
+                job.pf = {"ok": None, "why": f"not checked: gpu {gpu} busy ({'free memory unknown' if free < 0 else f'{free} MiB free'})"}
                 return
             self.stop.wait(a.poll_seconds)
         job.gpu = gpu
         self.set(job, "preflight")
         rc, oom, _, tail = self.spawn(job, self.pf_cmd(job), self.env(gpu), f"preflight_{job.id}", a.preflight_timeout, account=False)
         try:
-            m = json.loads((self.exp / "_preflight" / (PF + job.id) / "metrics.json").read_text(encoding="utf-8"))
+            m = json.loads((self.pf_dir / (PF + job.id) / "metrics.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             m = None
         if self.stop.is_set():
@@ -563,15 +726,22 @@ class Sweep:
             job.pf = {"ok": False, "why": ("oom: " if oom else "") + why, "seconds": round(time.time() - t0, 1)}
         job.gpu, job.status = None, "queued"
 
+    def clean_preflight(self) -> None:
+        shutil.rmtree(self.pf_dir, ignore_errors=True)
+        try:
+            self.pf_dir.parent.rmdir()  # only when no other (stale) preflight folder is left
+        except OSError:
+            pass
+
     def preflight(self) -> int | None:
         """Tiny real run of every run that is going to be started. Returns an exit code when the sweep must not go on (or only the preflight was asked)."""
         a = self.args
-        shutil.rmtree(self.exp / "_preflight", ignore_errors=True)
+        self.clean_preflight()
         lines, todo = ps_lines(), []
         for j in self.jobs:
             lock = self.exp / j.id / ".running"
-            why = ("finished" if run_state(self.exp, j.id) == "done" else
-                   "running elsewhere" if (lock.is_file() and lock_alive(lock)) or any(runs_id(ln, j.id) for ln in lines) else None)
+            why = ("skipped: no weights file" if j.skip else "finished" if run_state(self.exp, j.id) == "done" else
+                   "running elsewhere" if (lock.is_file() and lock_alive(lock)) or any(runs_id(ln, j.id, self.exp) for ln in lines) else None)
             if why:
                 j.pf = {"ok": None, "why": why}
             else:
@@ -594,17 +764,22 @@ class Sweep:
         for t in threads:
             while t.is_alive():
                 t.join(0.5)
-        shutil.rmtree(self.exp / "_preflight", ignore_errors=True)
+        self.clean_preflight()
         if self.stop.is_set():
             return 130
         failed = [j for j in todo if j.pf and j.pf["ok"] is False]
         for j in failed:
             self.set(j, f"preflight failed: {j.pf['why']}")
         self.queue = collections.deque(j for j in self.queue if j not in failed)
-        free = [f for f in (gpu_free_mib(g) for g in self.gpus) if f is not None]
+        peaks = [j.pf["peak_mem_mib"] for j in self.jobs if j.pf and j.pf.get("peak_mem_mib")]
+        if self.args.min_free_auto and peaks:
+            self.min_free = max(4096, int(1.3 * max(peaks) + 1024))
+            self.min_free_note = f"auto: 1.3 x the largest measured peak {max(peaks):.0f} MiB + 1024, at least 4096"
+            say(f"--min-free-mib auto: a GPU needs {self.min_free} MiB free ({self.min_free_note})")
+        free = [f for f in (gpu_free_mib(g) for g in self.gpus) if f is not None and f >= 0]
         text = preflight.build(self.jobs, len(self.gpus), a.max_hours, min(free) if free else None)
         self.pf_head = text.split("\n| # | id |")[0]
-        (self.exp / "preflight.md").write_text("# Sweep preflight\n\n" + text, encoding="utf-8")
+        (self.exp / "preflight.md").write_text("# Sweep preflight\n\nThe preflight trains one fresh epoch of a few batches: it does NOT exercise `--resume` (covered by the unit tests only).\n\n" + text, encoding="utf-8")
         print(text, flush=True)
         self.save()
         if a.preflight_only:
@@ -612,7 +787,7 @@ class Sweep:
         if failed and (a.preflight_strict or len(failed) == len(todo)):
             say("=" * 100)
             say(("PREFLIGHT FAILED for every run" if len(failed) == len(todo) else "PREFLIGHT FAILED (--preflight-strict)") + f": {len(failed)} of {len(todo)} runs; nothing is trained. "
-                "See experiments/preflight.md and logs/sweep/preflight_<id>.log")
+                "See <experiments>/preflight.md and logs/sweep/preflight_<id>.log")
             say("=" * 100)
             return 2
         if failed:
@@ -622,6 +797,18 @@ class Sweep:
         return None
 
     # phases
+    def prepare(self) -> None:
+        """Runs that never start: no weights file (skipped loudly), already finished."""
+        for j in list(self.queue):
+            if j.skip:
+                self.set(j, "skipped: " + j.skip)
+            elif run_state(self.exp, j.id) == "done":
+                write_meta(self.exp, j)
+                self.set(j, "done", "finished before (metrics.json exists)")
+            else:
+                continue
+            self.queue.remove(j)
+
     def train_all(self) -> None:
         threads = [threading.Thread(target=self.worker, args=(g,), name=f"gpu{g}", daemon=True) for g in self.gpus]
         for t in threads:
@@ -629,9 +816,24 @@ class Sweep:
         for t in threads:
             while t.is_alive():
                 t.join(0.5)  # the main thread stays responsive to SIGINT / SIGTERM
-        for j in self.queue:  # left over after a stop
+        for j in self.queue:  # left over after a stop / --max-hours / --gpu-wait-hours
             if j.status == "queued":
-                j.status, j.note = "not started (interrupted)", ""
+                j.status, j.note = (("not started (all GPUs busy too long)", "") if self.gave_up else ("not started (interrupted)", "") if self.stop.is_set()
+                                    else ("not started (max-hours)", ""))
+
+    def pick_gpu(self, job: Job) -> int | None:
+        """The GPU with the most free memory, once it has min_free (the same gate as the runs); None when stopped."""
+        while not self.stop.is_set():
+            table = smi_table()
+            if table is None:
+                return self.gpus[0]
+            best = max(self.gpus, key=lambda g: table.get(g, -1))
+            if table.get(best, -1) >= self.min_free:
+                return best
+            if job.status != "waiting for gpu":
+                self.set(job, "waiting for gpu", f"no GPU has {self.min_free} MiB free")
+            self.stop.wait(self.args.poll_seconds)
+        return None
 
     def full_evals(self) -> None:
         a = self.args
@@ -651,15 +853,29 @@ class Sweep:
             if self.stop.is_set():
                 j.status = "not started (interrupted)"
                 continue
-            j.gpu, j.started = self.gpus[0], time.time()
+            gpu = self.pick_gpu(j)
+            if gpu is None:
+                self.set(j, "not started (interrupted)")
+                continue
+            j.gpu, j.started = gpu, time.time()
             self.set(j, "running")
-            rc, _, last, _ = self.spawn(j, j.cmd, self.env(self.gpus[0], **j.env), j.id)
+            rc, _, last, _ = self.spawn(j, j.cmd, self.env(gpu, **j.env), j.id)
             if self.stop.is_set():
                 self.set(j, "interrupted")
             else:
                 self.set(j, "done" if rc == 0 else "failed", f"{'' if rc == 0 else f'exit {rc}: '}{last}")
 
     def run(self) -> int:
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.exp.mkdir(parents=True, exist_ok=True)
+        link_shared(self.exp, Path(self.args.shared_dir))
+        if not try_lock(self.lock_path, ("distill.sweep",)):
+            try:
+                info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                info = {}
+            die(f"another sweep is running on {self.exp}: pid {info.get('pid')} on {info.get('host')} since {info.get('started')} ({self.lock_path}). Wait for it, stop it "
+                "(kill <pid>), or use another --experiments folder. If it is dead (another host, crashed), delete the lock file.")
         main_thread = threading.current_thread() is threading.main_thread()
         old = {s: signal.signal(s, lambda *_: self.stop.set()) for s in (signal.SIGINT, signal.SIGTERM)} if main_thread else {}
         ticker_stop = threading.Event()
@@ -670,16 +886,17 @@ class Sweep:
 
         ticker = threading.Thread(target=tick, daemon=True)
         try:
-            self.logs.mkdir(parents=True, exist_ok=True)
-            self.exp.mkdir(parents=True, exist_ok=True)
             self.save()
             ticker.start()
+            self.prepare()
             if self.args.preflight:
                 code = self.preflight()
                 if code is not None:
                     return code
             self.train_all()
             self.save()
+            if self.gave_up:
+                return 3
             if not self.stop.is_set():
                 try:
                     compare.main(["--experiments", str(self.exp), "--md", str(self.exp / "compare.md")])
@@ -694,6 +911,7 @@ class Sweep:
         finally:
             ticker_stop.set()
             self.save()
+            unlock(self.lock_path)
             for s, h in old.items():
                 signal.signal(s, h)
         failed = [j.id for j in self.jobs if j.status.startswith(("failed", "preflight failed"))]
@@ -716,26 +934,40 @@ def main(argv=None) -> int:
     ap.add_argument("--only", nargs="+", metavar="ID", help="only these run ids")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the first command, run nothing")
     ap.add_argument("--label-map", default=str(ROOT / "experiments/label_map.json"), help="data.label_map of every run (distill.check_labels --write-map)")
-    ap.add_argument("--min-free-mib", type=int, default=12000, help="a GPU must have this much free memory before a run starts there")
+    ap.add_argument("--min-free-mib", default="auto", help="a GPU must have this much free memory before a run starts there; auto (default) = 12000 until the preflight, then "
+                    "1.3 x the largest measured peak memory + 1024 MiB (at least 4096)")
+    ap.add_argument("--gpu-wait-hours", type=float, help="exit with code 3 when ALL GPUs have stayed busy for this long (default: wait forever); nothing is lost, rerun later")
+    ap.add_argument("--allow-scratch", action="store_true", help="train the runs whose backbone has no pretrained weights file from random weights (default: skip them)")
     ap.add_argument("--top", type=int, help="after training: full_eval of the N runs with the best VeRi mAP (needs --full-eval-config and --work)")
     ap.add_argument("--full-eval-config", help="config yaml of problem_extractor.full_eval")
     ap.add_argument("--work", help="work folder of full_eval (the same for all models)")
-    ap.add_argument("--experiments", default=str(ROOT / "experiments"), help="experiment folder (output.dir of every run)")
+    ap.add_argument("--experiments", default=str(ROOT / "experiments" / "sweep"), help="experiment folder of the sweep (output.dir of every run; default experiments/sweep, "
+                    "so manual runs in experiments/ never mix in)")
     ap.add_argument("--logs", default=str(ROOT / "logs/sweep"), help="folder of the per-run logs")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="extra distill.train override for every run (repeatable)")
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"], help="--device of distill.train (default cuda)")
     ap.add_argument("--no-preflight", dest="preflight", action="store_false", help="skip the preflight (a tiny real run of every run before the long one)")
-    ap.add_argument("--preflight-only", action="store_true", help="run only the preflight, write experiments/preflight.md and exit")
+    ap.add_argument("--preflight-only", action="store_true", help="run only the preflight, write <experiments>/preflight.md and exit")
     ap.add_argument("--preflight-strict", action="store_true", help="abort before training when any preflight fails (default: skip only the failed runs)")
     for name, default, typ in (("--preflight-batches", 4, int), ("--preflight-queries", 100, int), ("--preflight-gallery", 800, int)):
         ap.add_argument(name, type=typ, default=default, help=f"preflight: {name[12:]} (default {default})")
-    for name, default in (("--preflight-timeout", 900.0), ("--preflight-wait-seconds", 600.0), ("--poll-seconds", 60.0), ("--gpu-wait-seconds", 6 * 3600.0), ("--refresh-seconds", 30.0)):
+    for name, default in (("--preflight-timeout", 900.0), ("--preflight-wait-seconds", 600.0), ("--poll-seconds", 60.0), ("--refresh-seconds", 30.0),
+                          ("--pause-seconds", 1800.0), ("--pause-window", 600.0)):
         ap.add_argument(name, type=float, default=default, help=argparse.SUPPRESS)
+    ap.add_argument("--shared-dir", default=str(ROOT / "experiments"), help=argparse.SUPPRESS)  # where teacher_reference.json / label_map.json are linked from
     ap.add_argument("--train-cmd", help=argparse.SUPPRESS)  # tests: replaces `python -m distill.train`
     ap.add_argument("--full-eval-cmd", help=argparse.SUPPRESS)  # tests: replaces `python -m problem_extractor.full_eval`
     args = ap.parse_args(argv)
     if args.epochs < 1:
         ap.error("--epochs must be >= 1")
+    args.min_free_auto = str(args.min_free_mib).lower() == "auto"
+    if args.min_free_auto:
+        args.min_free_mib = 12000
+    else:
+        try:
+            args.min_free_mib = int(args.min_free_mib)
+        except ValueError:
+            ap.error("--min-free-mib must be a number of MiB or auto")
     if args.top is not None and not (args.top >= 1 and args.full_eval_config and args.work):
         ap.error("--top N needs N >= 1, --full-eval-config and --work")
     exp, logs, args.label_map, sweep_file = (Path(p).expanduser().resolve() for p in (args.experiments, args.logs, args.label_map, args.sweep))
@@ -745,18 +977,28 @@ def main(argv=None) -> int:
             setattr(args, name, str(Path(getattr(args, name)).expanduser().resolve()))
     if not sweep_file.is_file():
         die(f"sweep file {sweep_file} not found")
-    jobs = build_plan(sweep_file, ROOT, exp, args.epochs, args.label_map, args.stages, args.only, list(train.parse_sets(args.set).items()), args.seed, args.max_runs)
+    jobs = build_plan(sweep_file, ROOT, exp, args.epochs, args.label_map, args.stages, args.only, list(train.parse_sets(args.set).items()), args.seed, args.max_runs,
+                      args.allow_scratch)
+    if args.gpus:
+        validate_gpus(args.gpus)
     gpus = args.gpus or default_gpus()
     launch = os.environ.get("SWEEP_LAUNCH") or (f"cd {shlex.quote(os.getcwd())} && PYTHONPATH={shlex.quote(str(ROOT))} {shlex.quote(sys.executable)} -m distill.sweep "
                                               f"{shlex.join(argv if argv is not None else sys.argv[1:])}")
     sw = Sweep(jobs, args, gpus, exp, logs, launch)
+    sw.weights_note = weights_report(jobs)
+    if sw.weights_note:
+        print(sw.weights_note, flush=True)
     if args.dry_run:
-        print(f"{len(jobs)} runs, stages {sorted({j.stage for j in jobs})}, gpus {gpus}, {args.epochs} epochs each (warmup {jobs[0].sets[4][1]}), "
-              f"label map {args.label_map}{'' if Path(args.label_map).is_file() else '  (MISSING: write it first)'}, experiments {exp}")
+        stages = list(dict.fromkeys(j.stage for j in jobs))
+        per = ", ".join(f"{st} {sum(1 for j in jobs if j.stage == st)}" + (f" ({sum(1 for j in jobs if j.stage == st and j.skip)} skipped: no weights file)"
+                                                                           if any(j.stage == st and j.skip for j in jobs) else "") for st in stages)
+        todo = [j for j in jobs if not j.skip]
+        print(f"{len(jobs)} runs ({per}); {len(todo)} would be trained, {len(jobs) - len(todo)} skipped for missing weights; {sum(j.epochs for j in todo)} epochs in total; "
+              f"gpus {gpus}; label map {args.label_map}{'' if Path(args.label_map).is_file() else '  (MISSING: write it first)'}; experiments folder {exp}")
         print(plan_table(jobs, exp))
         print("\nfirst command (CUDA_VISIBLE_DEVICES=<gpu>):\n  " + shlex.join(sw.train_cmd(jobs[0], False)))
-        print("\ncost = runs x epochs x epoch time; multiply the epoch time of your first manual run by "
-              f"{len(jobs)} runs x {args.epochs} epochs, divided by the number of GPUs ({len(gpus)}).")
+        print(f"\ncost = runs x epochs x epoch time: {sum(j.epochs for j in todo)} epochs over {len(gpus)} GPU(s); the preflight (scripts/run_sweep.sh --preflight-only) measures the epoch time "
+              "of every run and prints the estimate per stage.")
         return 0
     if not Path(args.label_map).is_file():
         die(f"label map {args.label_map} does not exist: python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --write-map {args.label_map}")

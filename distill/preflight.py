@@ -64,7 +64,7 @@ def build(jobs, n_gpus: int, max_hours: float | None = None, free_mib: int | Non
         j.est = j.sched = None
         if j.pf and j.pf.get("ok"):
             j.est = estimate(j.epochs, j.pf.get("done", 0), j.p, j.k, j.bpe_cfg, j.eval_every, j.pf)
-        if j.pf and j.pf.get("ok") is not False and j.pf.get("why") not in ("finished", "running elsewhere"):
+        if j.pf and j.pf.get("ok") is not False and not str(j.pf.get("why")).startswith(("finished", "running elsewhere", "skipped")):
             run.append(j)
     known = [j.est["total_s"] for j in run if j.est]
     fill = statistics.mean(known) if known else 0.0  # a run that was not checked counts with the mean of the others

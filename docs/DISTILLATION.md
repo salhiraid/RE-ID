@@ -251,13 +251,13 @@ schedule, which are **untuned**.
 **Status: written and tested on CPU only (fake `nvidia-smi`, fake train command, and a real 2-run end-to-end with the stub teacher on a fake VeRi tree, preflight included). Nothing here has
 run on the real server, with real VeRi, a real GPU or the real teacher; the CUDA peak-memory numbers and every time estimate are unverified until the first preflight there.**
 
-One command trains a whole list of configs on a GPU pool, writes `experiments/compare.md` and `experiments/osnet_report.md` and evaluates the best runs on the problem pipeline:
+One command trains a whole list of configs on a GPU pool into its own folder **`experiments/sweep/`** (the manual runs in `experiments/` never mix in; `--experiments` changes it; `teacher_reference.json` and `label_map.json` of `experiments/` are linked into it), writes `experiments/sweep/compare.md` and `experiments/sweep/osnet_report.md` and evaluates the best runs on the problem pipeline:
 ```bash
 export VERI_ROOT=/data/VeRi
 python -m distill.check_labels --data-root $VERI_ROOT --device cuda --n 6000 --write-map experiments/label_map.json     # once (section 6)
-bash scripts/run_sweep.sh --dry-run                                  # the plan: 57 runs, overrides, epochs, weights found, existing state; runs nothing
-bash scripts/run_sweep.sh --preflight-only --gpus 2 3 --max-hours 60 # only the preflight: does every config work, how long will it take (experiments/preflight.md)
-nohup bash scripts/run_sweep.sh --gpus 2 3 --max-hours 60 --top 3 \
+bash scripts/run_sweep.sh --dry-run                                  # the plan: runs per stage, total epochs, missing weight files (+ where to get them), overrides, existing state; runs nothing
+bash scripts/run_sweep.sh --preflight-only --gpus 2 3                # only the preflight: does every config work, how long will it take (experiments/sweep/preflight.md); then decide --max-hours from its ETA
+nohup bash scripts/run_sweep.sh --gpus 2 3 --top 3 \
     --full-eval-config /home/Raid/Data/fe_config.yaml --work /home/Raid/Data/fe_work > logs/sweep_main.out 2>&1 &     # or in tmux
 ```
 Every run is `python -m distill.train --config configs/distill/<base>.yaml --set id=<id> --set data.label_map=<map> --set train.epochs=N
@@ -269,17 +269,17 @@ with `CUDA_VISIBLE_DEVICES=<gpu>`; there is no yaml per run, `sweep.yaml` holds 
 ### 1. The first thing the sweep does: the preflight (default on; `--no-preflight`, `--preflight-only`, `--preflight-strict`)
 
 For every run that is going to be started (not finished, not running elsewhere) the sweep runs the real command with a tiny schedule, on the real GPU, teacher, label map and pretrained file, **in
-parallel over the GPUs**: `--set id=_preflight__<id> --set output.dir=experiments/_preflight --set output.log_md=null --set train.epochs=1 --set train.warmup_epochs=0 --set train.batches_per_epoch=4
+parallel over the GPUs**: `--set id=_preflight__<id> --set output.dir=experiments/sweep/_preflight/<sweep pid> --set output.log_md=null --set train.epochs=1 --set train.warmup_epochs=0 --set train.batches_per_epoch=4
 --set eval.every=1 --set eval.max_query=100 --set eval.max_gallery=800` (`--preflight-batches / -queries / -gallery`). It therefore catches config errors, a missing label map or weights file, a `pretrained_path`
 that does not fit the backbone, the teacher guards, student build errors, OOM, AMP and dataloader errors, and proves the evaluation, `best.pth` and `metrics.json` path with a subset evaluation
 (`eval.max_query` evenly spaced queries and the gallery images of their pids, cut or topped up to `eval.max_gallery`; both null = the full VeRi protocol). Each preflight has a 15 min timeout; a GPU
-that stays busy (below `--min-free-mib`) for 10 min is "not checked", not a failure. `experiments/_preflight/` is deleted afterwards, the logs stay in `logs/sweep/preflight_<id>.log`.
-(The brief said `eval.every=0`; the evaluation smoke needs `eval.every=1`, so it is 1 with the subset.)
+that stays busy (below `--min-free-mib`) for 10 min is "not checked", not a failure. `experiments/sweep/_preflight/<sweep pid>/` (own folder per sweep process) is deleted afterwards, the logs stay in `logs/sweep/preflight_<id>.log`.
+(The brief said `eval.every=0`; the evaluation smoke needs `eval.every=1`, so it is 1 with the subset.) **The preflight does NOT exercise `--resume`** (every preflight is a fresh one-epoch run); resume is covered by the unit tests only. A GPU that stays busy during the preflight makes the run "not checked", and a run skipped for a missing weights file is not preflighted.
 
 From each preflight come the steady **seconds per batch** (the first batch, with worker start-up and cudnn autotune, is excluded), the **peak GPU memory** (`peak_mem_mib` in `log.jsonl` and `metrics.json`,
 `torch.cuda.max_memory_allocated`, cuda only) and the evaluation seconds per image. **Estimated time of the real run = epochs x batches per epoch (`train.batches_per_epoch` or images // (p x k)) x seconds per batch
-+ evaluations x 13,257 VeRi images x seconds per image** (a resumed run counts its remaining epochs). The preflight table (printed at the start, `experiments/preflight.md`, its summary at the top of
-`experiments/sweep_status.md`) has per run: preflight result, s/batch, peak MiB, batches/epoch, train / eval / total hours, simulated start and end, and with `--max-hours` whether the run still gets started
++ evaluations x 13,257 VeRi images x seconds per image** (a resumed run counts its remaining epochs). The preflight table (printed at the start, `experiments/sweep/preflight.md`, its summary at the top of
+`experiments/sweep/sweep_status.md`) has per run: preflight result, s/batch, peak MiB, batches/epoch, train / eval / total hours, simulated start and end, and with `--max-hours` whether the run still gets started
 ("NO (not started)"); and per stage: runs, hours, **cumulative ETA (sum / number of GPUs)**, the simulated ready time and whether the stage boundary fits into `--max-hours` (yes / partly / NO). A peak
 above the memory currently free on the emptiest GPU gives a warning. These numbers are informational (+-30%: the epoch time depends on the GPU load; the preflight is short).
 
@@ -289,75 +289,87 @@ runs that are left; `--no-preflight` skips it.
 
 ### 2. What the stages test (queue order = file order, so if time runs out the most important ones are done)
 
-Everything about OSNet comes first (stage **O**, 51 runs, ids `osnet_...`; the baseline is `osnet_x0_5_e128` = x0.5, embed 128, input 256x128, the base config), then the other families (stage **A**).
+Everything about OSNet comes first (stage **O**, ids `osnet_...`; the baseline is `osnet_x0_5_e128` = x0.5, embed 128, input 256x128, the base config), then the other families (stage **A**).
 
 | stage | axis | runs | question |
 |---|---|---|---|
-| **O1** (9) | `width_embed` | `osnet_x0_5_e128` (baseline), `_e256`, `_e64`; `osnet_x0_25_e128` (native 128), `_e64`; `osnet_x0_75_e128/_e256`; `osnet_x1_0_e128/_e256` | width (conv5 width 128 / 256 / 384 / 512) x embedding size; ids = `osnet_<width>_e<embed>` |
+| **O1** (11) | `width_embed` / `seed` | `osnet_x0_5_e128` (baseline), `_e256`, `_e64`; `osnet_x0_25_e128` (native 128), `_e64`; `osnet_x0_75_e128/_e256`; `osnet_x1_0_e128/_e256`; then the baseline again with seeds 1 and 2 (`osnet_x0_5_e128__s1`, `__s2`: right after the grid, so the noise estimate exists early) | width (conv5 width 128 / 256 / 384 / 512) x embedding size; ids = `osnet_<width>_e<embed>` |
 | **O2** (19) | `loss` | `hard_only` (embed = relation = logit = 0, id = triplet = 1.0: **no distillation, the baseline**), `distill_only` (id = triplet = 0), `no_logit`, `no_relation`, `no_embed`, `embed_only`, `relation_only`, `logit_only` (one distillation term + id + triplet), `all_x2` (embed = relation = 2), `id1_tri1` (id = triplet = 1 next to the distillation), `no_triplet`, `no_id`, `embed_l2`, `relation_mse`, `relation_temp0.05/0.2`, `logit_temp2/8`, `smoothing_torch` | does distillation help at all, which term matters, are the untuned weights / kinds / temperatures right |
 | **O3** (4) | `input` | `in256x256`, `in224x112`, `in128x64`, `in64x32` (default 256x128) | accuracy against cost of the input; no size above 256: the teacher view is 256x256, never upsample |
 | **O4** (12) | `optim` | `lr0.1`, `lr0.02`, `adamw_3e-4`, `adamw_1e-3`, `wd1e-4`, `wd1e-3`, `pk8x8`, `pk32x4`, `grad_clip1`, `epochs30`, `epochs120` (fixed epochs), `no_amp` | the untuned optimisation settings |
-| **O5** (7) | `data_init` / `seed` | `no_erase`, `no_flip`, `color_jitter`, `scratch` (no ImageNet weights), `teacher_amp`, and the baseline again with seeds 1 and 2 (`osnet_x0_5_e128__s1`, `__s2`) | augmentation, ImageNet init, and **the noise of a single run** |
-| **A** (6) | `family` | `resnet18`, `mobilenetv3`, `efficientnet_b0` at e128 / e256 | the other backbone families (`experiments/compare.md`, not in the OSNet report) |
+| **O5** (5) | `data_init` | `no_erase`, `no_flip`, `color_jitter`, `scratch` (no ImageNet weights), `teacher_amp` | augmentation and ImageNet init |
+| **A** (6) | `family` | `resnet18`, `mobilenetv3`, `efficientnet_b0` at e128 / e256 | the other backbone families (`experiments/sweep/compare.md`, not in the OSNet report) |
 
-Every run's folder gets `experiments/<id>/sweep_meta.json` (`stage`, `axis`, `value`, `baseline`, `config_id`, `seed`, `init`) when the sweep starts it. `hard_only` uses the FastReID weights 1 / 1 (the base config has 0.5 / 0.5
+Every run's folder gets `experiments/sweep/<id>/sweep_meta.json` (`stage`, `axis`, `value`, `baseline`, `config_id`, `seed`, `init`) when the sweep starts it. `hard_only` uses the FastReID weights 1 / 1 (the base config has 0.5 / 0.5
 next to the distillation terms), so it is a properly scaled stand-alone hard-label training; the teacher still runs in that run. `--stages O3 A` / `--stages O` (prefix: O1..O5) / `--only <id> ...` / `--max-runs N`
 (the first N of the filtered queue) select a part. **`--seed S`** trains every run with `seed=S` (`--set seed=S`, id suffix `__s<S>`; the yaml runs that set a seed themselves are dropped): repeat the baseline or a
 whole stage with other seeds to measure the noise (`--stages O1 --seed 1`).
 
-**Pretrained weights are offline.** For every run the sweep looks for `models/pretrained/<backbone>.pth`, then `models/<backbone>_imagenet.pth` (`<backbone>` = the run's `student.backbone`: `osnet_x0_25`, `osnet_x0_5`,
-`osnet_x0_75`, `osnet_x1_0`, `resnet18`, `mobilenetv3_large_100`, `efficientnet_b0`) and passes the absolute path as `student.pretrained_path` (which replaces `student.pretrained`: no
-download is attempted). Without a file the run gets `student.pretrained=false` (random init) and `init: scratch (no weights file)` in the status, so a missing file never kills a run
-(but those runs are then not comparable with the ImageNet ones: put the files there first; `--dry-run` shows the `init` of every run). `scratch` never uses weights.
+**Pretrained weights are offline, and a run without them is skipped.** For every run the sweep looks for `models/pretrained/<backbone>.pth`, then `models/<backbone>_imagenet.pth` (`<backbone>` = the run's
+`student.backbone`: `osnet_x0_25`, `osnet_x0_5`, `osnet_x0_75`, `osnet_x1_0`, `resnet18`, `mobilenetv3_large_100`, `efficientnet_b0`) and passes the absolute path as `student.pretrained_path` (which replaces
+`student.pretrained`: nothing is ever downloaded). **Without a file the run is skipped** (`skipped: no weights file ...` in the status, never trained from random weights by accident, because such a run is not
+comparable with the ImageNet ones). The dry run and the start of the sweep list the missing files loudly, per backbone, with the expected file names and the torchreid download link of each OSNet width (Google
+Drive; copy the file to the server) and the runs that need it. `--allow-scratch` trains those runs from random weights instead (`init: scratch (no weights file)`, shown in the status and the report). A run with
+`init: scratch` in `sweep.yaml` (`osnet_x0_5_e128__scratch`) always starts from random weights and always runs. With only `models/osnet_x0_5_imagenet.pth` present, every `osnet_x0_5` run is trained and the other
+widths (x0.25, x0.75, x1.0) and families are skipped.
 
 ### 3. Cost
 
-`runs x epochs x epoch time / number of GPUs`: 57 runs x 60 epochs = 3,420 epochs (O alone: 51 x 60, plus the 30- and 120-epoch runs). The preflight table replaces the guess: it prints the estimate per run, per stage
-(cumulative) and for the whole sweep, and says which stage boundaries fit into `--max-hours`. Use `--max-hours H` (no new run is started after H hours; the running ones finish), `--stages` / `--only` / `--max-runs`
+`runs x epochs x epoch time / number of GPUs`; `--dry-run` prints the number of runs per stage and the total number of epochs of the plan as it is selected (`--epochs`, `--stages`, `--seed`, `--max-runs`, runs skipped for weights excluded). The preflight table replaces the guess: it prints the estimate per run, per stage
+(cumulative) and for the whole sweep, and says which stage boundaries fit into `--max-hours`. Choose `--max-hours H` from the preflight ETA (no new run is started after H hours; the running ones finish; there is no default and no recommended value), `--stages` / `--only` / `--max-runs`
 to run a part, and a long `--epochs` only after the O1 results are in.
 
 ### 4. Behaviour while unattended
 
-- **GPU pool**: one run per GPU; `--gpus 2 3` (default: all that `nvidia-smi` reports, else 0). A run starts when the GPU has `--min-free-mib` (12000) free, polled every minute; after 6 h
-  of waiting the run is `skipped: gpu busy` and the GPU takes the next one. `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so the ids are `nvidia-smi`'s.
-- **Never twice**: a finished run (`experiments/<id>/metrics.json`) is skipped; a run with the lock `experiments/<id>/.running` (pid + host; stale when the pid is dead, a lock of another host is
-  trusted) or a `distill.train` process of that id (`--set id=<id>`, else the stem of `--config`; this is how your manual `osnet_x0_5_e128` / `_e256` are recognised) is
+- **GPU pool**: one run per GPU; `--gpus 2 3` (default: all that `nvidia-smi` reports, else 0; ids that `nvidia-smi` does not report stop the sweep at the start). Each GPU worker waits for `--min-free-mib` free
+  **before it takes a run from the queue**, so a busy GPU never loses or skips a run: the other GPUs keep draining the queue. A GPU whose free memory cannot be read counts as not free. `--min-free-mib auto`
+  (default) = 12000 until the preflight, then 1.3 x the largest measured peak memory + 1024 MiB (at least 4096); a number overrides it. When ALL GPUs are busy the status says `all GPUs busy since <time>` and the
+  sweep keeps waiting; `--gpu-wait-hours H` makes it exit with code 3 after H hours of that (nothing is lost: the remaining runs are `not started (all GPUs busy too long)`, run the same command later).
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so the ids are `nvidia-smi`'s.
+- **One sweep per folder**: `experiments/sweep/sweep.lock` (pid, host, start time, checked against the process command line, so a reused pid after a reboot is stale). A second sweep on the same folder stops
+  with a message naming the first one; use another `--experiments` folder for a parallel sweep.
+- **Never twice**: a finished run (`<experiments>/<id>/metrics.json`) is skipped, **also when the process exited non-zero after writing it** (a crash in the interpreter teardown, exit 139): such a run is `done` with the exit
+  code in the note, never retried, relaunched or overwritten (`output.overwrite=true` is only passed on a fresh start without `metrics.json`). A run with the lock `<id>/.running` (pid + host + command; stale when the pid is dead or
+  is not a `distill` process, a lock of another host is trusted) or a `distill.train` process of that id **writing into the same experiments folder** (`--set id=<id>`, else the stem of `--config`; `--set output.dir`,
+  else `experiments/`: your manual runs in `experiments/` are in another folder and never block the sweep) is
   `running elsewhere: skipped`. A run with `last.pth` and no `metrics.json` is **resumed** (`--resume`, never `--force-resume`: a changed config makes the run fail with the list of differing
   keys; this happens when the same run was started by hand with other settings, e.g. 120 epochs: resume that one by hand). A folder without `last.pth` (crash in epoch 1) is restarted
   (`output.overwrite=true`, which only removes the run's own artifacts).
-- **Failures**: one automatic retry (resume) after a failure, then `failed` (see the note column and `logs/sweep/<id>.log`), the sweep goes on. An OOM in the log (`failed: oom`) requeues the
+- **Failures**: one automatic retry (resume) after a failure, then `failed` (see the note column and `logs/sweep/<id>.log`), the sweep goes on. **Fail fast**: 3 final failures in a row with the same non-OOM
+  error within 10 minutes (disk full, lost mount) pause the whole queue for 30 minutes (`PAUSED until` in the status; `--pause-seconds`, `--pause-window`), then those runs are retried once. An OOM in the log (`failed: oom`) requeues the
   run once at the END of the queue (the other runs may free memory), a second OOM is final.
 - **Stop**: `kill <pid>` or Ctrl-C (SIGTERM / SIGINT): nothing new is launched, the children get SIGTERM (SIGKILL after 30 s), the sweep removes its lock files, writes the status and exits 130.
   Checkpoints are written every epoch, so nothing is lost beyond the current epoch. `kill -9` leaves stale locks (cleaned by the next start) and orphaned children (caught by the process check).
 - **Resume after a reboot or a stop**: run the same command again. Finished runs are skipped, interrupted ones resume, `full_eval` is resumable (a finished step says so). Add `--no-preflight` to skip the repeated preflight.
 - Per-run logs `logs/sweep/<id>.log` (every attempt appended with its command line), `logs/sweep/preflight_<id>.log`, `logs/sweep/full_eval_<id>.log`.
 
-### 5. Reading `experiments/sweep_status.md`
+### 5. Reading `experiments/sweep/sweep_status.md`
 
 Rewritten atomically after every state change and every 30 s (so `epoch` and `best mAP` of running runs are fresh). The top shows the exact command to rerun, GPUs, epochs, limits, a summary and the preflight summary
 (estimates, stage table, failures). One row per run: `id`, `stage` (E = full evaluation), `status` (`queued`, `preflight`, `preflight failed: <reason>`, `waiting for gpu`, `running`, `retrying`, `done`, `failed`, `failed: oom`,
-`skipped: gpu busy`, `running elsewhere: skipped`, `not started (max-hours)`, `interrupted`, `not started (interrupted)`), `gpu`, `epoch` (last epoch in `log.jsonl` / planned), best VeRi mAP and rank-1 so far (percent,
+`skipped: no weights file ...`, `running elsewhere: skipped`, `not started (max-hours)`, `not started (all GPUs busy too long)`, `interrupted`, `not started (interrupted)`), `gpu`, `epoch` (last epoch in `log.jsonl` / planned), best VeRi mAP and rank-1 so far (percent,
 evaluated every 5 epochs), `init` (`imagenet (<file>)`, `scratch`, `scratch (no weights file)`), start time, seconds (this sweep), the estimated hours and the peak MiB from the preflight, and a note
 (the last output line of a failure, `resumed from epoch k`, the OOM requeue).
 
 ### 6. After the training
 
-`experiments/compare.md` (`python -m distill.compare`: every `experiments/*/metrics.json` plus the teacher row) and **`experiments/osnet_report.md`** (`python -m distill.compare_osnet`, also usable at any time on the
-finished runs: `python -m distill.compare_osnet [--experiments experiments] [--out experiments/osnet_report.md] [--plots] [--baseline osnet_x0_5_e128] [--noise 0.5]`). The report covers every finished OSNet run (backbone
-`osnet*` in `metrics.json`, VeRi results only) in six parts: (1) ranked table of all runs with the deltas in mAP / R1 points versus the baseline, train minutes and init; (2) one table per axis (width x embedding, losses,
+`experiments/sweep/compare.md` (`python -m distill.compare`: every `metrics.json` of the sweep folder plus the teacher row) and **`experiments/sweep/osnet_report.md`** (`python -m distill.compare_osnet`, also usable at any time on the
+finished runs: `python -m distill.compare_osnet [--experiments experiments/sweep] [--out experiments/sweep/osnet_report.md] [--plots] [--baseline osnet_x0_5_e128] [--noise 0.5]`). The report covers every finished OSNet run (backbone
+`osnet*` in `metrics.json`, VeRi results only) in six parts: (1) ranked table of the runs **comparable with the baseline** (same number of epochs and same kind of init) with the deltas in mAP / R1 points, the epochs, train minutes and init, and, apart, a table of the runs that are
+not comparable (the 30- and 120-epoch runs, `scratch`, a seed repeat of another length): no delta, and they do not enter the axis tables, the baseline mean, the noise threshold or the Pareto frontier; (2) one table per axis (width x embedding, losses,
 input, optimisation, data / init) with the baseline row and the best value marked; (3) **what matters**: per axis the best and worst value and the spread in mAP points, flagged MEANINGFUL only when a value differs from the baseline
 by more than the **noise threshold**; (4) the teacher row and the gap of the best OSNet to the teacher; (5) the Pareto frontiers (mAP vs deploy parameters, mAP vs embedding size; `--plots` adds three PNGs next to the report:
 delta per axis, mAP vs parameters, mAP vs embedding size, when matplotlib is installed); (6) runs that are missing, failed, skipped or unfinished, with their status from `sweep_status.md`.
-**Noise**: the sweep trains every config with ONE seed, so a delta of a few tenths of a point is not evidence. The baseline is repeated with seeds 1 and 2 at the end of O5; with those the threshold is 2 x the standard
+**Noise**: the sweep trains every config with ONE seed, so a delta of a few tenths of a point is not evidence. The baseline is repeated with seeds 1 and 2 right after O1; with those the threshold is 2 x the standard
 deviation of the baseline's seeds (stated in the report), otherwise the default 0.5 points, or `--noise`. Runs with the same `config_id` and different seeds (also from `--seed S` repeats) are averaged in the axis tables
 (mean mAP, n seeds).
 
 With `--top N --full-eval-config <yaml> --work <dir>` the N plan runs with the best VeRi mAP
-(`distill.compare.rank`; `python -m distill.compare --top N --ids ...` prints the same selection) go one after the other, on the first GPU, through
+(`distill.compare.rank`; `python -m distill.compare --top N --ids ...` prints the same selection) go one after the other, each on the GPU with the most free memory (waiting, like the training runs, until one has `--min-free-mib` free), through
 `python -m problem_extractor.full_eval --config <yaml> --encoder encoders.student:encode --model-name <id> --work <dir> --device cuda --batch 64 --temporal-problems-only --recovery-direction both`
 with `REID_WEIGHTS=experiments/<id>/best.pth REID_DEVICE=cuda`. A failing evaluation is `failed` in the table and the next one still runs. The full evaluations are not limited by `--max-hours`.
-Exit code: 0 all fine, 1 at least one run (or preflight, or evaluation) failed, 2 the preflight stopped the sweep, 130 stopped by a signal. The report and `compare.md` are written by the sweep itself (also when it is started through `scripts/run_sweep.sh`).
+Exit code: 0 all fine, 1 at least one run (or preflight, or evaluation) failed, 2 the preflight stopped the sweep, 3 all GPUs stayed busy for `--gpu-wait-hours`, 130 stopped by a signal. The report and `compare.md` are written by the sweep itself (also when it is started through `scripts/run_sweep.sh`).
 
 Tests: `distill/tests/test_sweep.py` (plan, dry run, skip / lock / resume decisions, status file, GPU gate with a fake `nvidia-smi`, preflight pass / fail / strict / only / skip / busy, the ETA arithmetic and schedule,
-retry / OOM requeue / max-hours with `distill/tests/fake_cmd.py`, SIGTERM, top-N, and two real `distill.train` runs with preflight through `distill/tests/stub_train.py`), `test_compare_osnet.py`, and the subset evaluation
+retry / OOM requeue / fail-fast pause / exit 139 after `metrics.json` / two sweeps on one folder / missing weights / busy GPU 0 + free GPU 1 / max-hours with `distill/tests/fake_cmd.py`, SIGTERM, top-N, and two real `distill.train` runs with preflight through `distill/tests/stub_train.py`), `test_compare_osnet.py`, and the subset evaluation
 and speed / memory telemetry in `test_eval_veri.py` / `test_train.py`.

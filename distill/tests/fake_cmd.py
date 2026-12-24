@@ -1,6 +1,6 @@
 """Stand-in for `python -m distill.train` and `python -m problem_extractor.full_eval` in the sweep tests (no torch, starts in milliseconds).
 
-Control directory = env FAKE_CTL: `<id>.mode` (ok | fail_once | oom_once | fail | sleep; the preflight run of a is `_preflight__a.mode`), `<id>.map` (the
+Control directory = env FAKE_CTL: `<id>.mode` (ok | fail_once | oom_once | fail | enospc | segv | sleep; the preflight run of a is `_preflight__a.mode`), `<id>.map` (the
 reported mAP, default 0.5), `<id>.spb` (sec_per_batch, default 0.1), `<id>.peak` (peak_mem_mib, default none), `images` (train images, default 640), `delay`
 (seconds per epoch), `full_eval_<id>.mode` (ok | fail). Every call is appended to FAKE_CTL/calls.jsonl. A finished fake run has the files of a real one
 (log.jsonl, last.pth, best.pth, metrics.json) so the sweep and distill.compare can read them.
@@ -47,8 +47,9 @@ def train(a, ctl: Path) -> int:
         for name in ("log.jsonl", "last.pth", "best.pth", "metrics.json"):
             (out / name).unlink(missing_ok=True)
     done = len(log.read_text().splitlines()) if log.is_file() else 0
-    if mode == "oom_once" and n == 0 or mode == "fail":
-        print("torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB" if mode != "fail" else "RuntimeError: boom")
+    if mode == "oom_once" and n == 0 or mode in ("fail", "enospc"):
+        print("torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB" if mode == "oom_once" else "RuntimeError: boom" if mode == "fail"
+              else "OSError: [Errno 28] No space left on device")
         return 1
     real = id_.removeprefix("_preflight__")
     mAP = float(read(ctl / f"{real}.map", "0.5"))
@@ -71,7 +72,7 @@ def train(a, ctl: Path) -> int:
         "train_images": int(read(ctl / "images", "640")), "batches_per_epoch": int(sets.get("train.batches_per_epoch", 10)),
         "sec_per_batch": float(read(ctl / f"{real}.spb", "0.1")), "eval_seconds_per_image": 0.001,
         **({"peak_mem_mib": float(read(ctl / f"{real}.peak", ""))} if (ctl / f"{real}.peak").is_file() else {})}))
-    return 0
+    return 139 if mode == "segv" else 0  # segv: the process dies in its teardown AFTER metrics.json was written
 
 
 if __name__ == "__main__":

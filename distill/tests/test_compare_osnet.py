@@ -13,17 +13,17 @@ from distill import compare_osnet as co
 B = "osnet_x0_5_e128"
 
 
-def add(exp: Path, id_, mAP, r1=None, *, axis="loss", value=None, deploy=0.53, embed=128, backbone="osnet_x0_5", baseline=False, config_id=None, seed=0, finished=True,
+def add(exp: Path, id_, mAP, r1=None, *, epochs=60, init="imagenet (models/osnet_x0_5_imagenet.pth)", axis="loss", value=None, deploy=0.53, embed=128, backbone="osnet_x0_5", baseline=False, config_id=None, seed=0, finished=True,
         input_size=(256, 128), stage="O2", meta=True, best=True):
     d = exp / id_
     d.mkdir(parents=True)
     (d / "metrics.json").write_text(json.dumps({
         "id": id_, "student": {"backbone": backbone}, "input_size": list(input_size), "embed_dim": embed, "params": {"total": (deploy + 0.3) * 1e6, "deploy": deploy * 1e6},
-        "epochs_done": 60 if finished else 20, "epochs": 60, "finished": finished, "seconds": 3600,
+        "epochs_done": epochs if finished else 20, "epochs": epochs, "finished": finished, "seconds": 3600,
         "best": {"mAP": mAP, "rank1": r1 or mAP + 0.1, "rank5": mAP + 0.2, "rank10": mAP + 0.25, "epoch": 55} if best else None}))
     if meta:
         (d / "sweep_meta.json").write_text(json.dumps({"id": id_, "stage": stage, "axis": axis, "value": value or id_, "baseline": baseline, "config_id": config_id or id_,
-                                                       "seed": seed, "init": "imagenet (models/osnet_x0_5_imagenet.pth)"}))
+                                                       "seed": seed, "init": init}))
 
 
 def make_exp(td, seeds=True) -> Path:
@@ -131,6 +131,32 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(pngs, ["osnet_report_delta.png", "osnet_report_embed.png", "osnet_report_params.png"])
         self.assertTrue(all((out.parent / p).stat().st_size > 1000 for p in pngs))
         self.assertIn("![osnet_report_delta](osnet_report_delta.png)", out.read_text())
+
+    def test_other_epochs_or_init_are_not_compared(self):
+        with tempfile.TemporaryDirectory() as td:
+            exp = make_exp(td)
+            add(exp, B + "__epochs30", 0.40, axis="optim", value="epochs30", epochs=30, stage="O4")
+            add(exp, B + "__epochs120", 0.80, axis="optim", value="epochs120", epochs=120, stage="O4")
+            add(exp, B + "__scratch", 0.30, axis="data_init", value="scratch", init="scratch", stage="O5")
+            add(exp, B + "__s3", 0.99, axis="seed", value="seed 3", config_id=B, seed=3, epochs=30, stage="O1")  # a seed repeat of another length is no repeat
+            text = co.report(exp)
+            s1, s2 = self.section(text, 1), self.section(text, 2)
+            self.assertIn("comparable with the baseline (60 epochs, imagenet init)", s1)
+            main, apart = s1.split("### Not comparable")
+            for i in ("epochs30", "epochs120", "scratch", "__s3"):
+                self.assertNotIn(i, main)  # not ranked with a delta, not in the axis tables
+                self.assertIn(i, apart)
+                self.assertNotIn(i, s2)
+            self.assertIn("| epochs |", apart)
+            self.assertIn("n/a", apart)
+            self.assertIn("2 x the std of the baseline over 3 seeds (1.00)", text)  # the 30-epoch seed is not in the baseline mean / noise
+            self.assertIn("Seed repeats: `osnet_x0_5_e128` n=3 mAP 70.00", text)
+            runs = co.load_runs(exp)[0]
+            comp = co.comparable(runs, next(r for r in runs if r["id"] == B))
+            self.assertNotIn(B + "__epochs120", [r["id"] for r in co.pareto(comp, "deploy")])
+            self.assertIn("best OSNet `osnet_x0_5_e256` | 74.00", self.section(text, 4))  # the 120-epoch .80 run is not "the best OSNet"
+            row = [ln for ln in s1.splitlines() if "| osnet_x0_5_e256 |" in ln][0]
+            self.assertIn("| 60 |", row)  # the epochs column
 
     def test_nothing_to_report(self):
         with tempfile.TemporaryDirectory() as td:

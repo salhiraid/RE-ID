@@ -92,18 +92,21 @@ config, parameter counts and feature size.
 ## 6. Unattended sweep (many runs, GPU pool, vacation mode)
 
 ```bash
-bash scripts/run_sweep.sh --dry-run                                   # plan of configs/distill/sweep.yaml: 57 runs, stage O = the OSNet grid (O1 width x embed, O2 losses incl. hard_only = no distillation, O3 input, O4 optimisation, O5 data/init/seeds), then A = other families
-bash scripts/run_sweep.sh --preflight-only --gpus 2 3 --max-hours 60  # tiny real run of EVERY config + time estimate per run / stage: experiments/preflight.md
-nohup bash scripts/run_sweep.sh --gpus 2 3 --max-hours 60 --top 3 --full-eval-config <fe_config.yaml> --work <fe_work> > logs/sweep_main.out 2>&1 &
-cat experiments/sweep_status.md                                       # live table; launch command + preflight summary at its top
-python -m distill.compare_osnet --plots                               # experiments/osnet_report.md: ranking, per-axis deltas, what matters (noise threshold), Pareto, missing runs
+bash scripts/run_sweep.sh --dry-run                                   # plan: runs per stage (stage O = the OSNet grid: O1 width x embed + seed repeats, O2 losses incl. hard_only, O3 input, O4 optimisation, O5 data/init; then A = other families), total epochs, MISSING weight files
+bash scripts/run_sweep.sh --preflight-only --gpus 2 3                 # tiny real run of EVERY config + time estimate per run / stage: experiments/sweep/preflight.md; choose --max-hours from it
+nohup bash scripts/run_sweep.sh --gpus 2 3 --top 3 --full-eval-config <fe_config.yaml> --work <fe_work> > logs/sweep_main.out 2>&1 &
+cat experiments/sweep/sweep_status.md                                 # live table; launch command + preflight summary at its top
+python -m distill.compare_osnet --plots                               # experiments/sweep/osnet_report.md: ranking, per-axis deltas, what matters (noise threshold), Pareto, missing runs
 ```
-**The first thing the sweep does is the preflight** (a 4-batch training + subset VeRi evaluation of every run to be started, in parallel over the GPUs): a failing run is `preflight failed: <reason>` and skipped, all failing = stop,
-`--preflight-strict` = any failure stops, `--no-preflight` skips it (use on a rerun). It prints the estimated hours per run, per stage (cumulative) and in total, and which stages fit into `--max-hours`.
-Needs `experiments/label_map.json` (step 1) and, for ImageNet init, `models/pretrained/<backbone>.pth` or `models/<backbone>_imagenet.pth` (otherwise the run starts from random weights and the
-status says `scratch (no weights file)`). 60 epochs per run by default (`--epochs`; `epochs30` / `epochs120` are fixed). Select with `--stages O3 A` (prefix `O` = O1..O5), `--only`, `--max-runs N`; `--seed S` repeats runs with another seed
-(measures the noise). Finished runs are skipped, runs of another process too (`running elsewhere`), interrupted ones resume: after a reboot or `kill` run the SAME command again. One retry after a failure, OOM requeues once at the end,
-`--max-hours` stops launching. At the end the sweep writes `experiments/compare.md`, `experiments/osnet_report.md` and, with `--top N`, runs `full_eval` of the N best (by VeRi mAP) on the first GPU.
+Everything of the sweep lives in **`experiments/sweep/`** (manual runs in `experiments/` never mix in; `teacher_reference.json` / `label_map.json` are linked there). **The first thing the sweep does is the preflight**
+(a 4-batch training + subset VeRi evaluation of every run to be started, in parallel over the GPUs; it does not exercise `--resume`): a failing run is `preflight failed: <reason>` and skipped, all failing = stop,
+`--preflight-strict` = any failure stops, `--no-preflight` skips it (use on a rerun). It prints the estimated hours per run, per stage (cumulative) and in total, and which stages fit into `--max-hours` (no default, none recommended).
+Needs `experiments/label_map.json` (step 1) and the ImageNet weights as `models/pretrained/<backbone>.pth` or `models/<backbone>_imagenet.pth`: **a run without its weights file is SKIPPED** (listed loudly with the torchreid
+download link); `--allow-scratch` trains it from random weights instead. 60 epochs per run by default (`--epochs`; `epochs30` / `epochs120` are fixed). Select with `--stages O3 A` (prefix `O` = O1..O5), `--only`, `--max-runs N`;
+`--seed S` repeats runs with another seed (measures the noise). Finished runs are skipped (also when the process crashed after writing `metrics.json`), runs of another process too (`running elsewhere`), interrupted ones resume: after a
+reboot or `kill` run the SAME command again. A GPU must have `--min-free-mib` (auto = 1.3 x preflight peak + 1024) free before it takes a run (no run is lost to a busy GPU; `--gpu-wait-hours H` exits with code 3 when all stay busy).
+One retry after a failure, OOM requeues once at the end, 3 identical non-OOM failures in 10 min pause the queue 30 min, one sweep per folder (`sweep.lock`). `--max-hours` stops launching. At the end the sweep writes
+`experiments/sweep/compare.md`, `experiments/sweep/osnet_report.md` (runs with other epochs / scratch init are listed apart, without deltas) and, with `--top N`, runs `full_eval` of the N best (by VeRi mAP) on the free GPU.
 Details and what each stage tests: `docs/DISTILLATION.md` section 11 (CPU-tested only).
 
 ## Tests (no GPU, no VeRi)
