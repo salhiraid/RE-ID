@@ -81,6 +81,8 @@ class AnswerTests(unittest.TestCase):
 
     def test_plates_are_not_stored(self):
         self.assertEqual(D.parse(answer(marks=["roof box", "licence plate AB-123-CD"]))["marks"], ["roof box"])
+        self.assertEqual(D.parse(answer(marks="roof rack"))["marks"], ["roof rack"])  # seen with a real model
+        self.assertEqual(D.parse(answer(marks=None))["marks"], [])
 
 
 class ServerTests(Base):
@@ -246,6 +248,7 @@ class PhotoTests(Base):
         models = {s: {(r["make"], r["model"]) for r in self.vehicles if r["split"] == s and r["model"]} for s in ("train", "val")}
         self.assertTrue(models["train"] and models["val"])
         self.assertFalse(models["train"] & models["val"])
+        self.assertLess(np.mean([r["split"] == "val" for r in self.vehicles]), 0.35)
         self.assertFalse({r["gid"] for r in self.vehicles if r["split"] == "train"} & {r["gid"] for r in self.vehicles if r["split"] == "val"})
 
     def test_only_proven_lookalikes_meet(self):
@@ -355,6 +358,34 @@ class Generated(Base):
             img = cv2.imread(str(self.td / name / r["file"]))
             LOOKS[r["file"]] = {**self.looks[r["uid"].split("/")[0]], "azimuth": float(r["azimuth"]) if r["azimuth"] else None, "f": G.unit(H.photo_encode([img]))[0]}
         return cfg
+
+
+class GeneratorTests(unittest.TestCase):
+    """qwen_edit with a stand-in for the pipeline: the real one needs a GPU."""
+
+    def test_qwen_edit(self):
+        from PIL import Image
+
+        from internal_dataset import generators as Gen
+        calls = []
+
+        def pipe(**kw):
+            calls.append(kw)
+            return mock.Mock(images=[kw["image"][0]])
+
+        img = np.zeros((60, 120, 3), np.uint8)
+        img[:] = (200, 30, 10)
+        with mock.patch.object(Gen, "_pipe", lambda: pipe):
+            out = cut_out(Gen.qwen_edit(img, 45, 0.0))
+            self.assertIsInstance(calls[0]["image"][0], Image.Image)
+            self.assertAlmostEqual(out.shape[1] / out.shape[0], 2, delta=0.05)  # the border is gone again
+            self.assertEqual(out[5, 5].tolist(), [200, 30, 10])  # BGR in, BGR out
+            self.assertIsNone(Gen.qwen_edit(img, 45, None))
+            with self.assertRaisesRegex(SystemExit, "steps of 45"):
+                Gen.qwen_edit(img, 30, 0.0)
+        for az, side in ((0, "front view"), (45, "front-left quarter view"), (-45, "front-right quarter view"), (180, "back view"), (-180, "back view"),
+                         (-135, "back-right quarter view"), (90, "left side view")):
+            self.assertTrue(Gen.prompt(az).startswith(f"<sks> {side} "), az)
 
 
 class SynthTests(Generated):

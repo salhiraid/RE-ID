@@ -47,7 +47,9 @@ Use null for everything that you cannot really see or recognise. A wrong answer 
 - end: which end of the vehicle is visible: "front", "rear", or "none" for a pure side view.
 - nose_points_to: towards which edge of the picture the front of the vehicle points: "left", "right", or "camera" for a straight front or rear view.
 - marks: things that set this one vehicle apart from others of the same model: roof box, sticker, lettering, dent, missing hubcap, special wheels, tow bar.
-  Never read, write or describe the licence plate."""
+  Never read, write or describe the licence plate.
+Answer with one JSON object and nothing else, with the keys clear, make, model, year_from, year_to, body, colour, end, nose_points_to, marks.
+""" + f"body is one of: {', '.join(VERI_TYPES)}. colour is one of: {', '.join(COLOURS)}."
 
 
 def _null(kind, **kw):
@@ -155,7 +157,8 @@ def parse(text: str) -> dict:
     y = [d.get("year_from"), d.get("year_to")]
     y[1] = y[1] or STILL_BUILT
     years = [int(y[0]), int(min(y[1], STILL_BUILT))] if model and isinstance(y[0], int) and isinstance(y[1], int) and 1950 <= y[0] <= y[1] else None
-    marks = [str(m) for m in d.get("marks") or [] if not re.search(r"plate|immatric", str(m), re.I)] if isinstance(d.get("marks"), list) else []
+    marks = [d["marks"]] if isinstance(d.get("marks"), str) else d["marks"] if isinstance(d.get("marks"), list) else []
+    marks = [str(m) for m in marks if m and not re.search(r"plate|immatric", str(m), re.I)]
     return {"make": make, "model": model, "years": years, "colour": d.get("colour") if d.get("colour") in COLOURS else None,
             "body": d.get("body") if d.get("body") in VERI_TYPES else None, "azimuth": AZIMUTH.get((d.get("end"), d.get("nose_points_to"))), "marks": marks}
 

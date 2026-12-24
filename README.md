@@ -43,6 +43,7 @@ Small re-ID students (OSNet, ResNet-18, MobileNetV3, EfficientNet-B0) with a 128
 
 ## Internal training set
 `python -m internal_dataset build` turns our annotated videos, or plain vehicle images, into a small multi-view re-ID set (vehicle, view angle, colour, type, look-alike groups, review sheets); `configs/distill/internal/` trains 128 / 256-d OSNet students on VeRi plus this set, with look-alikes in every batch. Videos used for training must be kept out of the evaluation with `full_eval --holdout-videos`. Findings, design, commands and what is still unverified: `docs/INTERNAL_DATASET.md`.
+Loose photos without video: names (make, model, years, colour) from a local vision-language model, question pages on which a person confirms the same vehicle, generated extra views with a check: `docs/IMAGE_DATASET.md`.
 
 ## Swap events
 The swaps file lists two entries per swap (last frame with the old GT label, first frame with the new one); a swap problem is one pair, T = the first new frame (`problems_version` 2). A track set built before that is migrated without new crops or templates: `docs/FULL_EVAL.md` section 3.3.

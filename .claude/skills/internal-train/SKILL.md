@@ -35,6 +35,7 @@ configs are untuned.
 | no_relation | `--set loss.weights.relation=0` |
 | circle | `--set loss.weights.circle=1 --set loss.weights.triplet=0` |
 | portrait | `--set student.student_input='[256, 128]'` |
+| no_generated | `--set data.internal.synthetic_max=0` (only for a set with generated views) |
 | clean_images | `--set data.aug.low_res_prob=0 --set data.aug.blur_prob=0 --set data.aug.jpeg_prob=0 --set data.internal.occlude_prob=0` |
 
 Give every run its own `--set id=...`. A difference smaller than the difference between the two seeds is not a result.

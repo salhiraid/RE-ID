@@ -1,9 +1,11 @@
 ---
 name: internal-dataset-from-images
-description: Build an internal re-ID training set from vehicle crops WITHOUT annotation (a folder of images, or tracks from a tracker) - find which images are the same vehicle, group vehicles of the same model and colour, estimate the view angle, measure the label quality. Use when asked to pseudo-label, cluster or regroup vehicle crops, group the same model or colour, or use unlabelled images for re-ID.
+description: Build an internal re-ID training set from vehicle crops WITHOUT annotation (a folder of images, or tracks from a tracker) - find which images are the same vehicle, group vehicles of the same model and colour, estimate the view angle, measure the label quality. Use when asked to pseudo-label, cluster or regroup vehicle crops, group the same model or colour, or use unlabelled images for re-ID. For loose photos without video use image-dataset.
 ---
 
 # Internal dataset from images without annotation
+
+For loose photos (no video, no track, no annotated videos to calibrate on) use the skill `image-dataset`: there a person confirms the pairs. This skill is for crops from videos.
 
 Two different questions, never mix them:
 

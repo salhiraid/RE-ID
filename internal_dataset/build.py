@@ -324,6 +324,8 @@ def choose(vehicles: dict, info: dict, gid: dict, s: dict, per_vehicle: int, pla
     for p in places if -1 in count else places[:-1]:  # something always stays in train
         if n_val >= s["val_frac"] * len(vehicles):
             break
+        if photos and val and n_val + count[p] > 1.5 * s["val_frac"] * len(vehicles):
+            continue
         val.add(p)
         n_val += count[p]
     if not val and s["val_frac"] > 0:

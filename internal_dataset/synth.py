@@ -150,7 +150,7 @@ def synth(cfg: dict) -> dict:
             if look and not verdict:
                 seen = look.describe(out)
                 off = None if to is None or seen["azimuth"] is None else abs((seen["azimuth"] - to + 180) % 360 - 180)
-                verdict = "another_model" if D.same_model(seen, attributes.get(rows[i]["uid"], {})) is False else "wrong_side" if off is None or off > 30 else ""
+                verdict = "another_model" if D.same_model(seen, attributes.get(rows[i]["uid"], {})) is False else "wrong_side" if off is None or off > 25 else ""
             if verdict:
                 why[verdict] += 1
             else:

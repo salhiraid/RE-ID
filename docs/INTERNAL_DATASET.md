@@ -1,7 +1,8 @@
 # Internal re-ID dataset and training with it
 
 Code: `internal_dataset/` (build, calibrate, probe), `distill/internal.py` (batches, metrics), configs `configs/internal_dataset.yaml` and `configs/distill/internal/`.
-Skills: `internal-dataset`, `internal-dataset-from-images`, `internal-train`. Agents: `dataset-curator`, `reid-trainer`.
+Loose photos without video: `docs/IMAGE_DATASET.md`.
+Skills: `internal-dataset`, `internal-dataset-from-images`, `image-dataset`, `internal-train`. Agents: `dataset-curator`, `reid-trainer`.
 Status: implemented and tested on synthetic data on a CPU. **Nothing here has seen a real video, the real teacher or a GPU yet** (section 8).
 
 ## 1. What was missing
@@ -36,7 +37,7 @@ needs. The same group used as hard negatives trains the opposite.
 | body type (9: sedan, suv, van, ...) | classifier fitted on the VeRi type labels | `probe` prints the accuracy |
 | relative size | box height x distance / median of the video | separates vans and trucks from cars |
 | look-alike group `gid` | encoder similarity, only between compatible colours and sizes | review it |
-| exact make and model | not automatic; `dataset-curator` or a person writes it per group in `note` | manual |
+| make, model, years | `describe`: a vision-language model on your own server (`work` and `vlm` in the config); written to `vehicles.csv` | `ask` measures it on loose photos; else check the sheets |
 
 VeRi-776 ships colour and type labels in `train_label.xml` (`colorID`, `typeID`), which answers the open question of `docs/PLAN.md` Phase 2. Check that your copy has the file.
 

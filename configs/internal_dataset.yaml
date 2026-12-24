@@ -68,7 +68,8 @@ photos:                     # labels: photos
 
 synth:                      # `synth`: generated views for the train vehicles of out_dir
   generator: null           # module:function(image, turn, azimuth) -> image or None | folder:<dir> with <dir>/<image name without .jpg>/<turn>.png
-  turns: [-45, 45]          # degrees added to the azimuth of a real image
+  turns: [-30, 30]          # degrees added to the azimuth of a real image. 3D-LENS (arXiv 2604.26520) measured +-30 as best: larger turns invent texture.
+                            # generators.qwen_edit knows only steps of 45: use [-45, 45] there
   per_vehicle: 2            # generated views kept per vehicle
   min_real_percentile: 10   # tied to its vehicle at least as well as this percentile of the real photos from another side
   check_views: false        # true = the model of `vlm` also looks at every generated view: wanted side? still the same car model? (recommended)

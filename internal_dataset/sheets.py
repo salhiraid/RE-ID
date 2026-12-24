@@ -43,7 +43,8 @@ def write_sheets(root: Path, vehicles: list[dict], crops: list[dict]) -> int:
                 prev = v["gid"]
                 _put(row, f"pid {v['pid']}", 6, 22, 0.6)
                 for k, t in enumerate((f"group {v['gid']}  ({v['lookalikes_in_video']} alike here)", f"{v['colour']} {v['colour_conf']}  {v['type']}",
-                                       f"video {v['video']}"[:32], f"views {v['n_views']}  span {v['azimuth_span']}")):
+                                       f"video {v['video']}"[:32] if v["video"] else "",
+                                       f"{v['make']} {v['model']} {v['years']}"[:32], f"views {v['n_views']}  span {v['azimuth_span']}")):
                     _put(row, t, 6, 44 + 18 * k)
                 for k, c in enumerate(by_pid[v["pid"]]):
                     x = TEXT_W + k * CELL
