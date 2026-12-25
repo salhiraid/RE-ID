@@ -403,6 +403,62 @@ class Generated(Base):
         return cfg
 
 
+class KnownTests(Base):
+    """The folder names say which photos are one vehicle, with the default settings: 24 vehicles with 2 to 4 photos."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        rng, lines, cls.n = np.random.default_rng(5), [], 0
+        for k in range(24):
+            v = {"paint": list(H.PAINT)[k // 2 % 5], "shape": 1.7, "mark": rng.integers(0, 256, (2, 3))}
+            (cls.td / "ids" / f"car_{k:02d}").mkdir(parents=True)
+            for m in range(2 + k % 3):  # every second vehicle is seen from one side only
+                az = 45.0 if k % 2 else 45.0 + 90 * m
+                cv2.imwrite(str(cls.td / "ids" / f"car_{k:02d}" / f"{m}.png"), H.draw_photo(v, az + 9 * m, rng))  # described in steps of 45 degrees
+                lines.append({"uid": f"car_{k:02d}/{m}.png", "make": "peugeot", "model": str(200 + k // 2 % 8), "model_agreement": 1.0, "years": [2015, 2020],
+                              "colour": v["paint"], "azimuth": (az + 180) % 360 - 180, "marks": []})
+                cls.n += 1
+        (cls.td / "work").mkdir()
+        (cls.td / "work" / "attributes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+
+    def config(self, name, pattern="(?P<vehicle>car_[^/]+)/", *sets):
+        path = self.td / f"{name}.yaml"
+        path.write_text(f"source: {{type: folder, root: {self.td / 'ids'}, pattern: '{pattern}'}}\nlabels: photos\nwork: {self.td / 'work'}\n"
+                        f"out_dir: {self.td / name}\nencoder: internal_dataset.tests.helpers:photo_encode\nsheets: false\n", encoding="utf-8")
+        return cli.load_config(path, sets)
+
+    def test_no_vehicle_is_lost_and_nobody_is_asked(self):
+        cfg = self.config("set")
+        s = B.build(cfg)
+        self.assertEqual((s["vehicles"], s["crops"], s["lookalikes_nobody_told_apart"]), (24, self.n, 0))
+        self.assertTrue(0 < s["val_vehicles"] < 10)
+        name = defaultdict(set)
+        for r in rows(self.td / "set" / "crops.csv"):
+            name[r["pid"]].add(r["uid"].split("/")[0])
+        self.assertTrue(all(len(v) == 1 for v in name.values()))
+        self.assertEqual(len(set.union(*name.values())), 24)
+        models = {sp: {r["model"] for r in rows(self.td / "set" / "vehicles.csv") if r["split"] == sp} for sp in ("train", "val")}
+        self.assertFalse(models["train"] & models["val"])
+        self.assertEqual(Q.ask(*B.load_photos(cfg), self.td / "work", cfg, B.read_crop, write=False)[1], [])
+
+    def test_only_some_are_known(self):
+        cfg = self.config("some", "(?P<vehicle>car_[01][0-9])?")  # car_20 to car_23 have to be asked
+        photos, _ = B.load_photos(cfg)
+        v = L.Vehicles(photos, {}, 0.95)
+        kept = [m for m in v.members.values() if len(m) > 1]
+        self.assertEqual((len(kept), sum(len(m) == 1 for m in v.members.values())), (20, sum(c.vehicle is None for c in photos.crops)))
+        pairs = [(photos.crops[i].vehicle, photos.crops[j].vehicle) for _, i, j in Q.open_pairs(v, {}).values()]
+        self.assertTrue(pairs and all(a is None or b is None for a, b in pairs))
+        new = next(i for i, c in enumerate(photos.crops) if c.vehicle is None)
+        a, b = (next(i for i, c in enumerate(photos.crops) if c.vehicle == n) for n in ("car_00", "car_01"))
+        uid = [photos.crops[i].uid for i in (a, b, new)]
+        v = L.Vehicles(photos, {tuple(sorted((uid[0], uid[2]))): ["same", "same"], tuple(sorted((uid[1], uid[2]))): ["same", "same"]}, 0.95)
+        self.assertTrue(v.different(a, b))  # one wrong answer does not join two known vehicles
+        self.assertNotEqual(v.find(a), v.find(b))
+        self.assertIn(v.find(new), (v.find(a), v.find(b)))
+
+
 class GeneratorTests(unittest.TestCase):
     """qwen_edit with a stand-in for the pipeline: the real one needs a GPU."""
 

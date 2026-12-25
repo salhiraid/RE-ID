@@ -36,7 +36,7 @@ def open_pairs(v: Vehicles, votes: dict) -> dict:
     asked = {tuple(sorted((f.index[a], f.index[b]))) for a, b in votes if a in f.index and b in f.index}
     for (i, j), p in zip(f.pairs.tolist(), v.p.tolist()):
         a, b = v.label[i], v.label[j]
-        if a == b or b in v.banned[a] or (i, j) in asked or a in v.conflicts or b in v.conflicts:
+        if a == b or v.different(a, b) or (i, j) in asked or a in v.conflicts or b in v.conflicts:
             continue
         if a > b:
             a, b, i, j = b, a, j, i

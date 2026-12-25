@@ -385,6 +385,9 @@ def build(cfg: dict) -> dict:
         V.set_azimuths(labelled, v["heading_window_s"], v["min_speed_mps"])
         V.described_azimuths(labelled, attributes)
         vehicles = by_key(labelled, lambda c: c.vehicle)
+        if cfg["source"]["type"] == "folder" and all(c.frame is None and c.track is None and c.video == "unknown" for c in labelled):
+            log.warning("nothing but the vehicle is known about these images: use labels: photos. With labels: annotation all are one video, so there is no "
+                        "validation, and two photos of one side count as copies")
     elif cfg["labels"] == "photos":
         answers = L.read_answers(work_dir(cfg) / "answers")[0]
         joined = L.Vehicles(photos, answers, cfg["groups"]["target_precision"])
@@ -407,7 +410,7 @@ def build(cfg: dict) -> dict:
                 embed(thin(cs, v["candidates"]), encode, cfg["batch"])
                 cs = [c for c in cs if c.feat is not None]
                 estimate_azimuths(cs, cal.get("view_probe"))
-            few = V.select_views(cs, v["per_vehicle"], v["min_dist"], v["max_occluded"])
+            few = V.select_views(cs, v["per_vehicle"], v["min_dist"] if joined is None else cfg["photos"]["min_dist"], v["max_occluded"])
             if len(few) >= least:
                 picked[name] = few
 
@@ -470,7 +473,7 @@ def build(cfg: dict) -> dict:
         summary.update(contradicting_vehicles=len(joined.conflicts), joined_without_a_person=joined.joined_alone,
                        lookalikes_nobody_told_apart=sum(h != "set0" for h in home.values()), with_model=sum(bool(a.get("model")) for a in attrs.values()))
     split = choose(picked, info, gid, cfg["select"], v["per_vehicle"], place)
-    if cfg["labels"] in ("images", "photos") and truth:
+    if cfg["labels"] == "images" and truth:
         rows = [(name, truth.get(c.uid)) for name, cs in vehicles.items() for c in cs]
         ids = {n: i for i, n in enumerate(vehicles)}
         summary["checked_against_annotation"] = G.pair_scores([ids[n] for n, _ in rows], [t for _, t in rows])

@@ -12,7 +12,7 @@ Does the collection hold several photos of the same physical vehicle, and does a
 
 | Answer | Do |
 |---|---|
-| Yes, the name says it | `source.pattern` with `(?P<vehicle>...)`, `labels: annotation`; skip step 2 |
+| Yes, the name says it | `source.pattern` with `(?P<vehicle>...)`, `labels: photos`; skip step 2. On the sheets, look for one vehicle in two folders and two vehicles in one folder |
 | Yes, but nobody knows which | all steps |
 | No, one photo per vehicle | Say clearly that these photos hold no re-ID identity. Offer them as look-alikes and for generated views next to a set from annotated videos (`photos.min_images: 1`) |
 

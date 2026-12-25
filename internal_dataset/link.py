@@ -1,6 +1,7 @@
 """Loose photos -> vehicles, with the answers of a person where the encoder cannot know (no video, no track, no annotation needed).
 
 What is known about a pair of photos, from strong to weak:
+  the folder or file name says the vehicle    known, nobody is asked
   a person said "same" / "different"          wins; a "same", and a "different" that surprises, count only after a second look
   both were cut out of the same photo         different
   a score learned from the answers            similarity, make / model / years, colour and sides together. It joins photos alone only above a level that was
@@ -214,7 +215,8 @@ class Score:
 # ---- vehicles -------------------------------------------------------------------------------------------------------------------
 
 class Vehicles:
-    """The photos joined so far. label[i] = vehicle of photo i; different(a, b): a person or a common photo proves that two vehicles are not one;
+    """The photos joined so far. label[i] = vehicle of photo i; different(a, b): a person, a common photo or two known vehicles (Crop.vehicle, from the
+    folder or file name) prove that two vehicles are not one;
     again: the pairs that need another look; conflicts: vehicles whose answers contradict each other after all looks."""
 
     def __init__(self, photos: Photos, votes: dict, target: float):
@@ -229,8 +231,11 @@ class Vehicles:
 
         n = len(photos.crops)
         self.parent, self.members, self.banned = list(range(n)), {i: [i] for i in range(n)}, defaultdict(set)
+        self.known, first = {i: c.vehicle for i, c in enumerate(photos.crops) if c.vehicle is not None}, {}
+        for i, name in list(self.known.items()):
+            self._join(first.setdefault(name, i), i)
         for i, j, _, v, _ in final:
-            if v == SAME:
+            if v == SAME and not self.different(i, j):
                 self._join(i, j)
         wrong = set()
         for i, j in [*photos.apart, *((i, j) for i, j, _, v, _ in final if v == DIFFERENT)]:
@@ -248,7 +253,7 @@ class Vehicles:
         for e in np.flatnonzero(auto)[np.argsort(-s[auto], kind="stable")]:
             i, j = photos.pairs[e]
             a, b = self.find(i), self.find(j)
-            if a != b and b not in self.banned[a] and tuple(photos.pairs[e]) not in self.again and self._fits(a, b):
+            if a != b and not self.different(a, b) and tuple(photos.pairs[e]) not in self.again and self._fits(a, b):
                 self._join(i, j)
                 self.joined_alone += 1
         self.conflicts = {self.find(i) for i in wrong}
@@ -267,6 +272,8 @@ class Vehicles:
         if len(self.members[a]) < len(self.members[b]):
             a, b = b, a
         self.parent[b] = a
+        if b in self.known:
+            self.known[a] = self.known[b]
         self.members[a] += self.members.pop(b)
         for c in self.banned.pop(b, set()):
             self.banned[c].discard(b)
@@ -281,7 +288,8 @@ class Vehicles:
         return not self.photos.contradict(facts).any() and (not here.any() or self.score.p(facts[here]).min() >= 0.5)
 
     def different(self, a, b) -> bool:
-        return self.find(b) in self.banned[self.find(a)]
+        a, b = self.find(a), self.find(b)
+        return b in self.banned[a] or (a in self.known and b in self.known and self.known[a] != self.known[b])
 
 
 def drop_wrong_models(model: dict, attributes: dict) -> dict:

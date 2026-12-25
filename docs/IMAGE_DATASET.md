@@ -18,7 +18,7 @@ Status: the workflow is tested on drawn vehicles, the naming on 48 public car ph
 
 | Your photos | What is possible |
 |---|---|
-| Several photos per vehicle, and a folder or file name says which | No questions needed: `source.pattern` with a `vehicle` group and `labels: annotation`. Best case. |
+| Several photos per vehicle, and a folder or file name says which | Best case, no questions needed: `source.pattern` with a `vehicle` group (section 3) |
 | Several photos per vehicle, nobody knows which | The workflow of section 3 |
 | One photo per vehicle (adverts, web pictures) | There is no real pair, so no re-ID identity can be learned from them alone. They help as extra look-alikes and with generated views (`photos.min_images: 1`), next to a set from our own videos. Do not expect more. |
 
@@ -51,7 +51,15 @@ labels: photos
 work: /data/photos/work       # descriptions, pages, answers
 out_dir: /data/photos/set_v1
 ```
-Every image must be one vehicle cut out of its photo, as a detector does it. Exact copies are removed.
+Every image must be one vehicle cut out of its photo, as a detector does it. Copies of the same picture are removed.
+
+**If the folder or file name says the vehicle**, only `pattern` changes, step 1 gives the names, and step 2 is not needed:
+```yaml
+source: {type: folder, root: /data/photos/images, pattern: '(?P<vehicle>[^/]+)/'}         # images/car_017/a.jpg, images/car_017/b.jpg
+# source: {type: folder, root: /data/photos/images, pattern: '(?P<vehicle>[^/_]+)_[^/]*$'}  # images/017_a.jpg, images/017_b.jpg
+```
+Is it known for a part only, make the group optional, for example `'(?P<vehicle>car_\d+)?'`: `ask` then asks about the other photos. Two known vehicles are never joined, so
+one vehicle must not have two folders.
 
 **1. Names.** Start a vision-language model on your own server, then describe every image. The pictures stay in your network: another address is refused unless
 `vlm.allow_remote: true`.

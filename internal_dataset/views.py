@@ -92,13 +92,14 @@ def quality(c) -> float:
 
 
 def view_distance(a, b) -> float:
-    """How different two crops of one vehicle look, about 1 per clear change: 45 degrees (without angles: 0.3 of cosine between the encoder
-    features), a factor 2 in size, half of the keypoints, 2 s."""
-    d = 0.0
+    """How different two crops of one vehicle look, about 1 per clear change: 45 degrees or 0.3 of cosine between the encoder features (the larger one:
+    a described angle is a multiple of 45 degrees, equal for two different photos of one side), a factor 2 in size, half of the keypoints, 2 s."""
+    look = 0.0
     if a.azimuth is not None and b.azimuth is not None:
-        d += (abs((a.azimuth - b.azimuth + 180) % 360 - 180) / 45.0) ** 2
-    elif a.feat is not None and b.feat is not None:
-        d += ((1 - float(a.feat @ b.feat)) / 0.3) ** 2
+        look = abs((a.azimuth - b.azimuth + 180) % 360 - 180) / 45.0
+    if a.feat is not None and b.feat is not None:
+        look = max(look, (1 - float(a.feat @ b.feat)) / 0.3)
+    d = look ** 2
     if a.size and b.size:
         d += np.log2(max(a.size) / max(b.size)) ** 2
     if a.visible is not None and b.visible is not None and (a.visible | b.visible).any():

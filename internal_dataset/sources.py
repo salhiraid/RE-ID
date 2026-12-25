@@ -80,7 +80,7 @@ def load_kit(root) -> list[Crop]:
 
 def load_folder(root, pattern: str | None = None, fps: float | None = None) -> list[Crop]:
     """Every image under root. pattern: regex on the relative posix path with any of the named groups video, track, frame, photo (the picture a
-    crop was cut from) and vehicle (the vehicle is known, e.g. one folder per vehicle: then use labels: annotation).
+    crop was cut from) and vehicle (the vehicle is known, e.g. one folder per vehicle: with labels: photos nobody is asked about it).
     Without a pattern nothing is guessed from the names: every image is its own node and no two images are known to be different."""
     root, rx, out, missed = Path(root), re.compile(pattern) if pattern else None, [], 0
     for p in sorted(q for q in root.rglob("*") if q.suffix.lower() in IMAGE_EXT):

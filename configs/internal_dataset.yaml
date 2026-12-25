@@ -8,8 +8,9 @@ source:
                             # also: photo = the picture a crop was cut from, vehicle = the known vehicle, e.g. '(?P<vehicle>[^/]+)/[^/]+\.jpg'
   fps: null                 # folder with frame numbers: frames per second, so that time differences are known
 out_dir: /path/to/internal_reid_v1   # outside git, must be new or empty
-labels: annotation          # annotation = vehicle ids from the annotation (or the `vehicle` of source.pattern)
-                            # images = tracks without annotation, vehicles are found by the encoder | photos = loose photos, the answers of `ask`
+labels: annotation          # annotation = vehicle ids from the annotation of the videos
+                            # images = tracks without annotation, vehicles are found by the encoder | photos = loose photos: the `vehicle` of source.pattern
+                            # and the answers of `ask`
 work: null                  # folder outside git for `describe` and `ask`: descriptions, features, pages, answers
 
 exclude_splits: []          # eval_split_v1.json of the tracking evaluation: its videos are never used for training
@@ -64,6 +65,7 @@ photos:                     # labels: photos
   candidates: 8             # per screen
   repeat: 0.05              # share of screens shown again, to measure the person
   min_images: 2             # 1 = also vehicles with a single photo (then add views with `synth`)
+  min_dist: 0.01            # like views.min_dist, but photos are few: only copies of one picture are left out, not photos of the same side
   unseen_models: true       # validation gets whole models that training never sees
 
 synth:                      # `synth`: generated views for the train vehicles of out_dir
